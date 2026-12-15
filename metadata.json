@@ -1,0 +1,6 @@
+{
+  "name": "Kho Vận 3D - Quản Lý & Mô Phỏng Pallet",
+  "description": "Hệ thống mô phỏng bố trí kho 3D tương tác, di chuyển pallet theo thời gian thực, quản lý lô hàng và ký nhận xuất nhập kho.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

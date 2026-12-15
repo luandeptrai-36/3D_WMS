@@ -1,0 +1,2420 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mô phỏng & Quản lý Pallet - Xuất Nhập Kho</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+:root{
+  --bg: #14171a;
+  --panel: #1c2024;
+  --panel-2: #22262b;
+  --line: #33383e;
+  --text: #e9e7e0;
+  --text-dim: #8b9098;
+  --orange: #ff7a29;
+  --blue: #4d8fb5;
+  --amber: #e8b84b;
+}
+*{box-sizing:border-box;}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--text);
+  font-family:'Oswald',sans-serif;
+  font-weight:400;
+}
+.wrap{
+  display:grid;
+  grid-template-columns: 320px 1fr;
+  gap:1px;
+  background:var(--line);
+  border:1px solid var(--line);
+  min-height:700px;
+}
+.panel{
+  background:var(--panel);
+  padding:20px 18px;
+  overflow-y:auto;
+}
+.brand{
+  display:flex;
+  align-items:baseline;
+  gap:8px;
+  margin-bottom:4px;
+}
+.brand .mark{
+  color:var(--orange);
+  font-family:'JetBrains Mono',monospace;
+  font-size:13px;
+  letter-spacing:1px;
+}
+h1{
+  font-size:17px;
+  font-weight:600;
+  letter-spacing:0.5px;
+  text-transform:uppercase;
+  margin:0 0 2px;
+  color:var(--text);
+}
+.sub{
+  font-size:11.5px;
+  color:var(--text-dim);
+  margin:0 0 22px;
+  letter-spacing:0.3px;
+}
+.group{
+  margin-bottom:18px;
+  padding-bottom:16px;
+  border-bottom:1px solid var(--line);
+}
+.group:last-of-type{border-bottom:none;}
+.group-label{
+  font-size:11px;
+  text-transform:uppercase;
+  letter-spacing:1.2px;
+  color:var(--orange);
+  font-weight:500;
+  margin-bottom:10px;
+}
+.field{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  margin-bottom:9px;
+}
+.field label{
+  font-size:12.5px;
+  color:var(--text-dim);
+  flex:1;
+}
+.field input{
+  width:78px;
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  color:var(--text);
+  font-family:'JetBrains Mono',monospace;
+  font-size:13px;
+  padding:6px 8px;
+  border-radius:2px;
+  text-align:right;
+}
+.field input:focus{
+  outline:none;
+  border-color:var(--orange);
+}
+.field .unit{
+  font-family:'JetBrains Mono',monospace;
+  font-size:11px;
+  color:var(--text-dim);
+  width:20px;
+}
+.orient{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+.orient label{
+  display:flex;
+  align-items:flex-start;
+  gap:8px;
+  font-size:12px;
+  color:var(--text-dim);
+  cursor:pointer;
+  padding:8px 9px;
+  border:1px solid var(--line);
+  border-radius:2px;
+  background:var(--panel-2);
+}
+.orient label.active{
+  border-color:var(--orange);
+  color:var(--text);
+}
+.orient input{margin-top:2px;}
+.orient .oname{
+  display:block;
+  font-size:12.5px;
+  color:var(--text);
+  margin-bottom:2px;
+}
+.orient .odesc{
+  display:block;
+  font-size:10.5px;
+  color:var(--text-dim);
+  line-height:1.4;
+}
+.main{
+  background:#0c0e10;
+  position:relative;
+  display:flex;
+  flex-direction:column;
+}
+.viewport{
+  flex:1;
+  position:relative;
+  min-height:400px;
+}
+canvas#c{display:block;width:100%;height:100%;}
+.hint{
+  position:absolute;
+  bottom:12px;
+  left:14px;
+  font-family:'JetBrains Mono',monospace;
+  font-size:10.5px;
+  color:var(--text-dim);
+  letter-spacing:0.3px;
+  pointer-events:none;
+}
+.stats{
+  display:grid;
+  grid-template-columns:repeat(4,1fr);
+  border-top:1px solid var(--line);
+  background:var(--panel);
+}
+.stat{
+  padding:14px 16px;
+  border-right:1px solid var(--line);
+}
+.stat:last-child{border-right:none;}
+.stat-label{
+  font-size:10.5px;
+  text-transform:uppercase;
+  letter-spacing:1px;
+  color:var(--text-dim);
+  margin-bottom:6px;
+}
+.stat-value{
+  font-family:'JetBrains Mono',monospace;
+  font-size:24px;
+  font-weight:600;
+  color:var(--text);
+  line-height:1;
+}
+.stat-value.accent{color:var(--orange);}
+.stat-note{
+  font-size:10px;
+  color:var(--text-dim);
+  margin-top:4px;
+  font-family:'JetBrains Mono',monospace;
+  line-height:1.5;
+}
+.formula-box{
+  border-top:1px solid var(--line);
+  background:#15181b;
+  padding:12px 16px;
+  font-family:'JetBrains Mono',monospace;
+  font-size:11.5px;
+  color:var(--text-dim);
+  line-height:1.7;
+}
+.formula-box .fl-label{
+  color:var(--orange);
+  text-transform:uppercase;
+  letter-spacing:1px;
+  font-size:10px;
+  margin-bottom:4px;
+}
+.formula-box b{color:var(--text);font-weight:500;}
+.fill-box{
+  border-top:1px solid var(--line);
+  background:#15181b;
+  padding:14px 16px 12px;
+}
+.fill-box-head{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  margin-bottom:8px;
+}
+.fill-ratio-text{
+  font-family:'JetBrains Mono',monospace;
+  font-size:20px;
+  font-weight:600;
+  color:var(--orange);
+}
+.fill-bar-track{
+  width:100%;
+  height:10px;
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  border-radius:5px;
+  overflow:hidden;
+  margin-bottom:8px;
+}
+.fill-bar-fill{
+  height:100%;
+  background:linear-gradient(90deg, var(--blue), var(--orange));
+  transition:width 0.3s ease;
+}
+.fill-bar-fill.full{background:linear-gradient(90deg, var(--amber), #c94f4f);}
+.warn{
+  font-size:11.5px;
+  color:var(--amber);
+  background:rgba(232,184,75,0.08);
+  border:1px solid rgba(232,184,75,0.25);
+  padding:8px 10px;
+  border-radius:2px;
+  margin-top:6px;
+  line-height:1.5;
+  display:none;
+}
+.search-row{
+  display:flex;
+  gap:6px;
+  margin-bottom:8px;
+}
+.search-row input{
+  flex:1;
+  min-width:0;
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  color:var(--text);
+  font-family:'JetBrains Mono',monospace;
+  font-size:13px;
+  padding:8px 10px;
+  border-radius:2px;
+  letter-spacing:0.5px;
+}
+.search-row input:focus{
+  outline:none;
+  border-color:var(--orange);
+}
+.search-row button{
+  background:var(--orange);
+  border:none;
+  color:#14171a;
+  font-weight:600;
+  font-size:12.5px;
+  padding:0 16px;
+  border-radius:2px;
+  cursor:pointer;
+  font-family:'Oswald',sans-serif;
+  letter-spacing:0.3px;
+}
+.search-row button:hover{background:#ff8f47;}
+.search-clear{
+  width:100%;
+  background:transparent;
+  border:1px solid var(--line);
+  color:var(--text-dim);
+  font-size:11.5px;
+  padding:7px;
+  border-radius:2px;
+  cursor:pointer;
+  font-family:'Oswald',sans-serif;
+  margin-top:2px;
+}
+.search-clear:hover{color:var(--text); border-color:var(--text-dim);}
+.search-msg{
+  font-size:11.5px;
+  line-height:1.5;
+  min-height:16px;
+  margin-bottom:8px;
+}
+.search-msg.ok{color:#7fae7a;}
+.search-msg.err{color:var(--amber);}
+
+/* Card tìm kiếm chuẩn */
+.search-result-card{
+  margin-top:8px;
+  background:#14171a;
+  border:1px solid var(--orange);
+  border-radius:3px;
+  padding:14px 15px;
+  font-size:12px;
+  line-height:1.6;
+  color:var(--text-dim);
+  box-shadow: 0 4px 14px rgba(0,0,0,0.5);
+}
+.search-result-card .src-title{
+  font-family:'JetBrains Mono',monospace;
+  font-size:14px;
+  font-weight:700;
+  color:var(--text);
+  margin-bottom:4px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+}
+.search-result-card .src-loc{color:var(--orange); font-size:13px; font-weight:700;}
+.search-result-card b{color:var(--text); font-weight:600;}
+.search-result-card .src-row{display:flex; justify-content:space-between; gap:8px; margin-bottom:2px;}
+.search-result-card .src-sec{
+  margin-top:8px;
+  padding-top:8px;
+  border-top:1px solid var(--line);
+}
+.search-result-card .src-sec-label{
+  font-size:11px;
+  text-transform:uppercase;
+  letter-spacing:1px;
+  color:var(--orange);
+  font-weight:600;
+  margin-bottom:6px;
+}
+.search-result-card .src-photos{display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;}
+
+/* ===== Tabbar ===== */
+.tabbar{
+  display:flex;
+  gap:1px;
+  background:var(--line);
+  border-bottom:1px solid var(--line);
+}
+.tab-btn{
+  flex:0 0 auto;
+  background:var(--panel);
+  color:var(--text-dim);
+  border:none;
+  padding:13px 22px;
+  font-family:'Oswald',sans-serif;
+  font-size:12.5px;
+  font-weight:500;
+  text-transform:uppercase;
+  letter-spacing:0.8px;
+  cursor:pointer;
+  border-bottom:2px solid transparent;
+}
+.tab-btn:hover{color:var(--text);}
+.tab-btn.active{
+  color:var(--orange);
+  border-bottom:2px solid var(--orange);
+  background:var(--panel-2);
+}
+.tab-content{display:none;}
+.tab-content.active{display:block;}
+
+/* ===== Trang quản lý ===== */
+.mgpage{
+  padding:22px 26px 60px;
+  max-width:1500px;
+  margin:0 auto;
+}
+.mg-head{margin-bottom:18px;}
+.mg-head h2{
+  font-size:18px;
+  font-weight:600;
+  text-transform:uppercase;
+  letter-spacing:0.5px;
+  margin:0 0 4px;
+  color:var(--text);
+}
+.mg-head p{
+  font-size:12px;
+  color:var(--text-dim);
+  margin:0;
+}
+.card{
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:3px;
+  padding:18px 20px;
+  margin-bottom:20px;
+}
+.card-title{
+  font-size:11px;
+  text-transform:uppercase;
+  letter-spacing:1.2px;
+  color:var(--orange);
+  font-weight:500;
+  margin-bottom:14px;
+}
+.form-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fill, minmax(190px,1fr));
+  gap:12px 14px;
+}
+.form-grid .fitem{display:flex; flex-direction:column; gap:5px;}
+.form-grid .fitem.wide{grid-column:span 2;}
+.form-grid .fitem.full{grid-column: 1 / -1;}
+.form-grid label{
+  font-size:11px;
+  color:var(--text-dim);
+  text-transform:uppercase;
+  letter-spacing:0.5px;
+}
+.form-grid input, .form-grid select, .form-grid textarea{
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  color:var(--text);
+  font-family:'JetBrains Mono',monospace;
+  font-size:12.5px;
+  padding:8px 9px;
+  border-radius:2px;
+  width:100%;
+}
+.form-grid input:focus, .form-grid select:focus, .form-grid textarea:focus{
+  outline:none;
+  border-color:var(--orange);
+}
+.inline-btn-field{display:flex; gap:6px;}
+.inline-btn-field input{flex:1; min-width:0;}
+.btn{
+  background:var(--orange);
+  border:none;
+  color:#14171a;
+  font-weight:600;
+  font-size:12px;
+  padding:9px 18px;
+  border-radius:2px;
+  cursor:pointer;
+  font-family:'Oswald',sans-serif;
+  letter-spacing:0.3px;
+  text-transform:uppercase;
+  white-space:nowrap;
+}
+.btn:hover{background:#ff8f47;}
+.btn.secondary{
+  background:var(--panel-2);
+  color:var(--text);
+  border:1px solid var(--line);
+}
+.btn.secondary:hover{border-color:var(--text-dim);}
+.btn.small{padding:5px 10px; font-size:11px;}
+.btn.danger{background:#c94f4f; color:#fff;}
+.btn.danger:hover{background:#e05a5a;}
+.form-actions{
+  display:flex;
+  gap:10px;
+  margin-top:16px;
+  align-items:center;
+}
+.radio-row{display:flex; gap:10px;}
+.radio-row label{
+  flex:1;
+  display:flex;
+  align-items:center;
+  gap:7px;
+  font-size:12px;
+  color:var(--text-dim);
+  cursor:pointer;
+  padding:9px 10px;
+  border:1px solid var(--line);
+  border-radius:2px;
+  background:var(--panel-2);
+  text-transform:none;
+  letter-spacing:0;
+}
+.radio-row label.active{border-color:var(--orange); color:var(--text);}
+.summary-row{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+  gap:1px;
+  background:var(--line);
+  border:1px solid var(--line);
+  margin-bottom:20px;
+}
+.summary-cell{
+  background:var(--panel);
+  padding:14px 16px;
+}
+.summary-cell .stat-label{font-size:10.5px; text-transform:uppercase; letter-spacing:1px; color:var(--text-dim); margin-bottom:6px;}
+.summary-cell .stat-value{font-family:'JetBrains Mono',monospace; font-size:20px; font-weight:600; color:var(--orange);}
+.table-wrap{
+  overflow-x:auto;
+  border:1px solid var(--line);
+  border-radius:3px;
+}
+table.data-table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:12px;
+  font-family:'JetBrains Mono',monospace;
+  min-width:1150px;
+}
+table.data-table th{
+  background:var(--panel-2);
+  color:var(--text-dim);
+  text-transform:uppercase;
+  font-size:10px;
+  letter-spacing:0.6px;
+  padding:10px 10px;
+  text-align:left;
+  border-bottom:1px solid var(--line);
+  white-space:nowrap;
+  font-family:'Oswald',sans-serif;
+}
+table.data-table td{
+  padding:9px 10px;
+  border-bottom:1px solid var(--line);
+  color:var(--text);
+  white-space:nowrap;
+}
+table.data-table tbody tr:hover{background:rgba(255,122,41,0.05);}
+table.data-table tbody tr:last-child td{border-bottom:none;}
+.pill{
+  display:inline-block;
+  padding:2px 8px;
+  border-radius:10px;
+  font-size:10px;
+  text-transform:uppercase;
+  letter-spacing:0.4px;
+  font-family:'Oswald',sans-serif;
+}
+.pill.ok{background:rgba(127,174,122,0.15); color:#7fae7a;}
+.pill.warn{background:rgba(232,184,75,0.15); color:var(--amber);}
+.pill.danger{background:rgba(201,79,79,0.18); color:#e07a7a;}
+.pill.in{background:rgba(77,143,181,0.18); color:var(--blue);}
+.pill.out{background:rgba(255,122,41,0.18); color:var(--orange);}
+.empty-note{
+  padding:26px;
+  text-align:center;
+  color:var(--text-dim);
+  font-size:12.5px;
+}
+.thumb{
+  width:36px; height:36px;
+  object-fit:cover;
+  border-radius:2px;
+  border:1px solid var(--line);
+  cursor:pointer;
+  vertical-align:middle;
+}
+.thumb-empty{
+  width:36px; height:36px;
+  border:1px dashed var(--line);
+  border-radius:2px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  color:var(--text-dim);
+  font-size:9px;
+  text-align:center;
+}
+.io-list{display:flex; flex-direction:column; gap:12px;}
+.io-card{
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  border-radius:3px;
+  padding:14px 16px;
+  display:grid;
+  grid-template-columns:auto 1fr auto auto;
+  gap:14px;
+  align-items:center;
+}
+.io-card .photos{display:flex; gap:6px;}
+.io-card .io-meta{font-size:12px; color:var(--text-dim); line-height:1.7;}
+.io-card .io-meta b{color:var(--text); font-weight:500;}
+.io-card .io-meta .io-title{font-size:13px; color:var(--text); font-weight:500; margin-bottom:2px; font-family:'Oswald',sans-serif; text-transform:uppercase; letter-spacing:0.4px;}
+.filter-row{display:flex; gap:10px; margin-bottom:14px; flex-wrap:wrap;}
+.filter-row input, .filter-row select{
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  color:var(--text);
+  font-family:'JetBrains Mono',monospace;
+  font-size:12px;
+  padding:8px 10px;
+  border-radius:2px;
+}
+.filter-row input{flex:1; min-width:180px;}
+.file-drop{
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+.form-subhead{
+  font-size:11px;
+  text-transform:uppercase;
+  letter-spacing:1.2px;
+  color:var(--orange);
+  font-weight:500;
+  margin:16px 0 12px;
+  padding-top:14px;
+  border-top:1px solid var(--line);
+}
+
+/* Chứng từ kèm nút upload riêng biệt */
+.doc-box-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fill, minmax(210px, 1fr));
+  gap:10px;
+  margin-top:4px;
+}
+.doc-card{
+  background:var(--panel-2);
+  border:1px solid var(--line);
+  border-radius:3px;
+  padding:10px 12px;
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  transition:border-color 0.2s;
+}
+.doc-card.checked{border-color:var(--orange);}
+.doc-card-top{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  cursor:pointer;
+}
+.doc-card-top input[type=checkbox]{
+  margin:0;
+  cursor:pointer;
+  width:16px;
+  height:16px;
+}
+.doc-card-top span{
+  font-size:12px;
+  color:var(--text);
+  font-weight:500;
+  user-select:none;
+}
+.doc-upload-btn{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  font-size:11px;
+  color:var(--text-dim);
+  background:rgba(255,255,255,0.04);
+  border:1px dashed var(--line);
+  border-radius:2px;
+  padding:5px 8px;
+  cursor:pointer;
+}
+.doc-upload-btn:hover{color:var(--orange); border-color:var(--orange);}
+.doc-file-badge{
+  font-size:10px;
+  color:var(--orange);
+  font-family:'JetBrains Mono',monospace;
+  margin-top:2px;
+}
+
+/* Signature styles */
+.sig-box{
+  background: #0f1214;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  padding: 10px;
+  display: inline-block;
+}
+.sig-canvas{
+  background: #111316;
+  border: 1px solid var(--line);
+  cursor: crosshair;
+  touch-action: none;
+  display: block;
+}
+.sig-tools{
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  align-items: center;
+}
+
+/* Danh sách pallet chọn xuất/nhập */
+.pallet-select-container{
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 3px;
+  padding: 10px 12px;
+}
+.pallet-select-header{
+  display: flex;
+  gap: 10px;
+  margin-bottom: 8px;
+  align-items: center;
+}
+.pallet-select-header input{
+  flex: 1;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 2px;
+  font-family: 'JetBrains Mono', monospace;
+}
+.pallet-multi-select{
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pallet-pick-item{
+  display: grid;
+  grid-template-columns: 24px 120px 1fr 90px 100px 130px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: rgba(255,255,255,0.02);
+  border: 1px solid rgba(255,255,255,0.04);
+  border-radius: 2px;
+  font-size: 12px;
+  font-family: 'JetBrains Mono', monospace;
+  cursor: pointer;
+}
+.pallet-pick-item:hover{
+  background: rgba(255,122,41,0.06);
+  border-color: rgba(255,122,41,0.3);
+}
+.pallet-pick-item.selected{
+  background: rgba(255,122,41,0.12);
+  border-color: var(--orange);
+}
+.pallet-pick-item input[type=checkbox]{
+  width: 15px; height: 15px; margin: 0; cursor: pointer;
+}
+
+.modal-bg{
+  display:none;
+  position:fixed; inset:0;
+  background:rgba(0,0,0,0.85);
+  z-index:100;
+  align-items:center;
+  justify-content:center;
+}
+.modal-bg.active{display:flex;}
+.modal-bg img{max-width:90vw; max-height:88vh; border:2px solid var(--line); border-radius:3px;}
+.modal-close{
+  position:absolute;
+  top:18px; right:24px;
+  color:#fff;
+  font-size:26px;
+  cursor:pointer;
+  font-family:'Oswald',sans-serif;
+}
+.modal-panel{
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:4px;
+  padding:22px 24px;
+  max-width:640px;
+  width:92vw;
+  max-height:86vh;
+  overflow-y:auto;
+  font-size:12.5px;
+  color:var(--text-dim);
+  line-height:1.7;
+}
+.modal-panel h3{
+  font-size:15px;
+  color:var(--text);
+  text-transform:uppercase;
+  letter-spacing:0.5px;
+  margin:0 0 14px;
+  font-weight:600;
+}
+.modal-panel .dp-sec{margin-top:14px; padding-top:12px; border-top:1px solid var(--line);}
+.modal-panel .dp-sec-label{font-size:10.5px; text-transform:uppercase; letter-spacing:1px; color:var(--orange); margin-bottom:6px;}
+.modal-panel b{color:var(--text); font-weight:500;}
+.modal-panel .dp-photos{display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;}
+.modal-panel .dp-photos img{width:64px; height:64px; object-fit:cover; border-radius:2px; border:1px solid var(--line); cursor:pointer;}
+
+@media(max-width:768px){
+  .wrap{grid-template-columns:1fr;}
+  .pallet-pick-item{grid-template-columns:24px 1fr; gap:4px;}
+  .io-card{grid-template-columns:1fr; text-align:left;}
+  table.data-table{min-width:1000px;}
+}
+</style>
+</head>
+<body>
+<div class="tabbar">
+  <button type="button" class="tab-btn active" data-tab="tab-warehouse">Sơ đồ kho 3D</button>
+  <button type="button" class="tab-btn" data-tab="tab-pallets">Quản lý Pallet</button>
+  <button type="button" class="tab-btn" data-tab="tab-io">Nhập / Xuất kho & Ký nhận</button>
+</div>
+
+<div id="tab-warehouse" class="tab-content active">
+<div class="wrap">
+  <div class="panel">
+    <div class="brand"><span class="mark">///</span></div>
+    <h1>Bố trí pallet trong kho</h1>
+    <p class="sub">Nhập kích thước kho và pallet để tính số dãy, số pallet mỗi dãy và số tầng chất cao.</p>
+
+    <div class="group">
+      <div class="group-label">Tìm pallet / vị trí</div>
+      <div class="search-row">
+        <input type="text" id="searchInput" placeholder="Mã pallet (PL-0001, PL-0003-1) hoặc A5 / A5-T2" autocomplete="off">
+        <button type="button" id="searchBtn">Tìm</button>
+      </div>
+      <div id="searchMsg" class="search-msg"></div>
+      <div class="stat-note" id="searchHint">—</div>
+      <button type="button" id="searchClearBtn" class="search-clear">Xóa làm nổi bật</button>
+      <div id="searchResultCard" class="search-result-card" style="display:none;"></div>
+    </div>
+
+    <div class="group">
+      <div class="group-label">Hướng sắp xếp dãy kệ</div>
+      <div class="orient">
+        <label id="orLabelLength">
+          <input type="radio" name="orient" value="length" checked>
+          <span>
+            <span class="oname">Theo chiều dài</span>
+            <span class="odesc">Pallet nối dài dọc theo L, các dãy kệ xếp cạnh nhau theo chiều rộng W</span>
+          </span>
+        </label>
+        <label id="orLabelWidth">
+          <input type="radio" name="orient" value="width">
+          <span>
+            <span class="oname">Theo chiều rộng</span>
+            <span class="odesc">Pallet nối dài dọc theo W, các dãy kệ xếp cạnh nhau theo chiều dài L</span>
+          </span>
+        </label>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="group-label">Kích thước kho (m)</div>
+      <div class="field"><label>Chiều dài (L)</label><input type="number" id="whL" value="50" min="1" step="0.5"><span class="unit">m</span></div>
+      <div class="field"><label>Chiều rộng (W)</label><input type="number" id="whW" value="30" min="1" step="0.5"><span class="unit">m</span></div>
+      <div class="field"><label>Chiều cao (H)</label><input type="number" id="whH" value="10" min="1" step="0.5"><span class="unit">m</span></div>
+    </div>
+
+    <div class="group">
+      <div class="group-label">Kích thước pallet (m)</div>
+      <div class="field"><label>Dài (dọc theo dãy)</label><input type="number" id="plL" value="1.2" min="0.1" step="0.1"><span class="unit">m</span></div>
+      <div class="field"><label>Sâu (vào kệ)</label><input type="number" id="plW" value="1.0" min="0.1" step="0.1"><span class="unit">m</span></div>
+      <div class="field"><label>Cao (kể cả hàng)</label><input type="number" id="plH" value="1.5" min="0.1" step="0.1"><span class="unit">m</span></div>
+    </div>
+
+    <div class="group">
+      <div class="group-label">Thông số kệ &amp; lối đi</div>
+      <div class="field"><label>Lối đi xe nâng</label><input type="number" id="aisle" value="3.0" min="0" step="0.1"><span class="unit">m</span></div>
+      <div class="field"><label>Khe hở giữa tầng</label><input type="number" id="lvlGap" value="0.15" min="0" step="0.05"><span class="unit">m</span></div>
+      <div class="field"><label>Cách trần</label><input type="number" id="topGap" value="0.5" min="0" step="0.1"><span class="unit">m</span></div>
+      <div class="field"><label>Cách tường</label><input type="number" id="wallGap" value="0.3" min="0" step="0.1"><span class="unit">m</span></div>
+    </div>
+
+    <div class="group">
+      <div class="group-label">Tải trọng mỗi pallet</div>
+      <div class="field"><label>Khối lượng hàng</label><input type="number" id="wgtPerPallet" value="500" min="0" step="10"><span class="unit">kg</span></div>
+      <div class="field"><label>Thể tích hàng</label><input type="number" id="volPerPallet" value="1.8" min="0" step="0.1"><span class="unit">m³</span></div>
+    </div>
+
+    <div id="warnBox" class="warn"></div>
+  </div>
+
+  <div class="main">
+    <div class="viewport">
+      <canvas id="c"></canvas>
+      <div class="hint">Kéo chuột để xoay · Lăn chuột để phóng to<br><span style="opacity:0.85;">Ô màu = vị trí đã có pallet thực tế · Ô xám = vị trí còn trống</span></div>
+    </div>
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-label">Số dãy kệ</div>
+        <div class="stat-value" id="outRows">0</div>
+        <div class="stat-note" id="outRowsNote">2 đầu là dãy đơn, giữa là dãy đôi</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Pallet / dãy kệ</div>
+        <div class="stat-value" id="outPerRow">0</div>
+        <div class="stat-note" id="outPerRowNote">theo hướng đã chọn</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Pallet theo chiều cao</div>
+        <div class="stat-value" id="outLevels">0</div>
+        <div class="stat-note">số tầng chất</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Tổng số pallet trong kho</div>
+        <div class="stat-value accent" id="outTotal">0</div>
+        <div class="stat-note" id="outFormula">dãy × pallet/dãy × tầng</div>
+      </div>
+    </div>
+    <div class="stats" style="grid-template-columns:repeat(2,1fr);">
+      <div class="stat">
+        <div class="stat-label">Tổng khối lượng chứa được</div>
+        <div class="stat-value accent" id="outWeight">0</div>
+        <div class="stat-note" id="outWeightNote">kg</div>
+      </div>
+      <div class="stat" style="border-right:none;">
+        <div class="stat-label">Tổng thể tích hàng chứa được</div>
+        <div class="stat-value accent" id="outVolume">0</div>
+        <div class="stat-note">m³</div>
+      </div>
+    </div>
+    <div class="fill-box">
+      <div class="fill-box-head">
+        <span class="fl-label" style="margin:0;">Tỷ lệ lấp đầy kho (theo dữ liệu Quản lý Pallet)</span>
+        <span id="fillRatioText" class="fill-ratio-text">0%</span>
+      </div>
+      <div class="fill-bar-track">
+        <div class="fill-bar-fill" id="fillBarFill" style="width:0%;"></div>
+      </div>
+      <div class="stat-note" id="fillDetailNote">0 / 0 pallet đang lưu kho so với sức chứa tính toán</div>
+      <div id="fillWarn" class="warn" style="margin-top:8px;"></div>
+    </div>
+    <div class="formula-box">
+      <div class="fl-label">Cách tính số dãy kệ</div>
+      <div id="formulaText">—</div>
+    </div>
+  </div>
+</div>
+</div>
+
+<!-- ===================== TAB: QUẢN LÝ PALLET ===================== -->
+<div id="tab-pallets" class="tab-content">
+  <div class="mgpage">
+    <div class="mg-head">
+      <h2>Quản lý Pallet &amp; Phân rã mã hàng</h2>
+      <p>Thêm đơn lẻ hoặc tự động sinh chuỗi mã pallet con nối tiếp theo số thùng và số pallet phân bổ.</p>
+    </div>
+
+    <div class="summary-row" id="palletSummary"></div>
+
+    <div class="card">
+      <div class="card-title">Thêm / Nhập Pallet Mới</div>
+      <div class="form-grid">
+        <div class="fitem">
+          <label>Mã pallet gốc</label>
+          <div class="inline-btn-field">
+            <input type="text" id="pf_code" placeholder="VD: PL-0003">
+            <button type="button" class="btn secondary small" id="pf_genCode">Tự sinh</button>
+          </div>
+        </div>
+        <div class="fitem wide">
+          <label>Tên mặt hàng</label>
+          <input type="text" id="pf_name" placeholder="VD: Mì tôm Hảo Hảo">
+        </div>
+        <div class="fitem">
+          <label>Ngày vào kho</label>
+          <input type="date" id="pf_dateIn">
+        </div>
+        <div class="fitem">
+          <label>Ngày ra kho</label>
+          <input type="date" id="pf_dateOut">
+        </div>
+        <div class="fitem">
+          <label>Tổng SL (Thùng/Kiện)</label>
+          <input type="number" id="pf_qty" min="1" step="1" value="100">
+        </div>
+        <div class="fitem">
+          <label>Số pallet phân bổ (chia)</label>
+          <input type="number" id="pf_palletCount" min="1" step="1" value="1" title="Nhập số pallet muốn chia nhỏ để sinh mã PL-xxxx-1...PL-xxxx-N">
+        </div>
+        <div class="fitem">
+          <label>Đơn vị tính</label>
+          <input type="text" id="pf_unit" placeholder="thùng / bao" value="thùng">
+        </div>
+        <div class="fitem">
+          <label>Đơn giá / 1 ĐVT (đ)</label>
+          <input type="number" id="pf_price" min="0" step="1000" placeholder="0" value="120000">
+        </div>
+        <div class="fitem">
+          <label>Khối lượng / 1 ĐVT (kg)</label>
+          <input type="number" id="pf_unitWeight" min="0" step="0.1" placeholder="VD: 5" value="1.3">
+        </div>
+        <div class="fitem">
+          <label>Hạn sử dụng</label>
+          <input type="date" id="pf_expiry">
+        </div>
+        <div class="fitem wide">
+          <label>Ghi chú</label>
+          <input type="text" id="pf_note" placeholder="Tùy chọn">
+        </div>
+      </div>
+
+      <div class="form-subhead">Thông tin giao nhận &amp; Giấy tờ đính kèm</div>
+      <div class="form-grid">
+        <div class="fitem">
+          <label>Người nhận (Họ và tên)</label>
+          <input type="text" id="pf_receiverName" placeholder="Họ và tên người nhận">
+        </div>
+        <div class="fitem">
+          <label>Người giao (Họ và tên)</label>
+          <input type="text" id="pf_delivererName" placeholder="Họ và tên người giao">
+        </div>
+        <div class="fitem">
+          <label>Biển số xe</label>
+          <input type="text" id="pf_truckPlate" placeholder="VD: 51C-123.45">
+        </div>
+        <div class="fitem">
+          <label>Công ty giao hàng</label>
+          <input type="text" id="pf_company" placeholder="Tên đơn vị vận chuyển">
+        </div>
+        <div class="fitem">
+          <label>Số CCCD</label>
+          <input type="text" id="pf_cccd" placeholder="12 số">
+        </div>
+        <div class="fitem">
+          <label>Giấy xác nhận online</label>
+          <input type="text" id="pf_onlineConfirm" placeholder="Mã / Link xác nhận">
+        </div>
+
+        <!-- MỤC 1: CÁC LOẠI CHỨNG TỪ KÈM TẢI FILE RIÊNG BIỆT -->
+        <div class="fitem full">
+          <label>Giấy tờ kèm theo &amp; Đính kèm file/ảnh riêng từng loại</label>
+          <div class="doc-box-grid" id="pf_docGrid">
+            <!-- Render JS -->
+          </div>
+        </div>
+
+        <div class="fitem wide">
+          <label>Giấy tờ khác</label>
+          <input type="text" id="pf_docOther" placeholder="VD: Giấy ủy quyền nhận hàng...">
+        </div>
+        <div class="fitem wide">
+          <label>Hình ảnh seal / chụp nguyên trạng pallet</label>
+          <div class="file-drop">
+            <input type="file" id="pf_sealPhoto" accept="image/*" multiple>
+          </div>
+          <div class="photos" id="pf_sealPreview" style="margin-top:8px;"></div>
+        </div>
+      </div>
+
+      <div class="form-actions">
+        <button type="button" class="btn" id="pf_submit">+ Thêm Pallet (Tự sinh mã con nếu chia lô)</button>
+        <button type="button" class="btn secondary" id="pf_reset">Làm mới form</button>
+        <button type="button" class="btn secondary" id="pf_export" style="margin-left:auto;">Xuất CSV</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Danh sách pallet</div>
+      <div class="filter-row">
+        <input type="text" id="pf_search" placeholder="Tìm theo mã pallet (PL-0003, PL-0003-1) hoặc tên mặt hàng...">
+        <select id="pf_filterStatus">
+          <option value="all">Tất cả trạng thái</option>
+          <option value="in">Đang tồn kho</option>
+          <option value="out">Đã xuất kho</option>
+          <option value="expiring">Sắp hết hạn (≤30 ngày)</option>
+          <option value="expired">Đã hết hạn</option>
+        </select>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Mã pallet</th><th>Mặt hàng</th><th>Ngày vào</th><th>Ngày ra</th>
+              <th>SL Thùng</th><th>ĐVT</th><th>Đơn giá</th><th>Thành tiền</th>
+              <th>Hạn SD</th><th>Số ngày tồn</th><th>Trọng lượng</th>
+              <th>Trạng thái</th><th>Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="palletTableBody"></tbody>
+        </table>
+      </div>
+      <div id="palletEmpty" class="empty-note" style="display:none;">Chưa có pallet nào.</div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== TAB: NHẬP / XUẤT KHO ===================== -->
+<div id="tab-io" class="tab-content">
+  <div class="mgpage">
+    <div class="mg-head">
+      <h2>Nhập / Xuất kho &amp; Ký nhận điện tử</h2>
+      <p>Chọn chi tiết danh sách pallet xuất, tính tổng giá trị/khối lượng, chọn loại container và ký xác nhận trực tiếp.</p>
+    </div>
+
+    <div class="summary-row" id="ioSummary"></div>
+
+    <div class="card">
+      <div class="card-title">Tạo phiếu nhập / xuất kho &amp; Ký nhận online</div>
+      <div class="radio-row" id="io_typeRow">
+        <label id="io_typeInLbl" class="active">
+          <input type="radio" name="io_type" value="in" checked>
+          <span>Phiếu Nhập kho</span>
+        </label>
+        <label id="io_typeOutLbl">
+          <input type="radio" name="io_type" value="out">
+          <span>Phiếu Xuất kho</span>
+        </label>
+      </div>
+      
+      <div class="form-grid" style="margin-top:14px;">
+        <div class="fitem">
+          <label>Loại Container / Phương tiện</label>
+          <select id="io_contType">
+            <option value="Container 20' Dry">Container 20' Thường (GP)</option>
+            <option value="Container 40' Dry">Container 40' Thường (GP)</option>
+            <option value="Container 40' HC">Container 40' Cao (HQ/HC)</option>
+            <option value="Container 45' HC">Container 45' Cao (HQ)</option>
+            <option value="Container Lạnh (Reefer)">Container Lạnh (RF)</option>
+            <option value="Container Flat Rack">Container Flat Rack / Open Top</option>
+            <option value="Xe tải thùng 5 tấn">Xe tải 5 tấn</option>
+            <option value="Xe tải thùng 15 tấn">Xe tải 15 tấn</option>
+            <option value="Xe tải đầu kéo / Fooc">Xe đầu kéo rơ-moóc</option>
+            <option value="Khác">Phương tiện khác</option>
+          </select>
+        </div>
+        <div class="fitem">
+          <label>Số xe (Đầu kéo / Xe tải)</label>
+          <input type="text" id="io_truck" placeholder="VD: 51C-123.45">
+        </div>
+        <div class="fitem">
+          <label>Số container</label>
+          <input type="text" id="io_cont" placeholder="VD: TEMU1234567">
+        </div>
+        <div class="fitem">
+          <label>Số seal niêm phong</label>
+          <input type="text" id="io_seal" placeholder="VD: SL-9081234">
+        </div>
+        <div class="fitem">
+          <label>Người giao / nhận hàng</label>
+          <input type="text" id="io_person" placeholder="Họ và tên">
+        </div>
+        <div class="fitem">
+          <label>Số CCCD người nhận/giao</label>
+          <input type="text" id="io_cccd" placeholder="12 số">
+        </div>
+        <div class="fitem">
+          <label>Ngày giờ thực hiện</label>
+          <input type="datetime-local" id="io_time">
+        </div>
+        <div class="fitem wide">
+          <label>Ghi chú phiếu</label>
+          <input type="text" id="io_note" placeholder="Ghi chú thêm về chuyến hàng">
+        </div>
+
+        <!-- MỤC 3: SỬA LỖI DANH SÁCH PALLET XUẤT NHẬP & THÊM TÌM KIẾM -->
+        <div class="fitem full">
+          <label>Danh sách Pallet xuất / nhập chi tiết (Chọn để tính tổng pallet &amp; giá trị)</label>
+          <div class="pallet-select-container">
+            <div class="pallet-select-header">
+              <input type="text" id="io_pallet_search" placeholder="Tìm nhanh pallet theo mã hoặc tên mặt hàng...">
+              <button type="button" class="btn secondary small" id="io_selectAll">Chọn tất cả</button>
+              <button type="button" class="btn secondary small" id="io_deselectAll">Bỏ chọn</button>
+            </div>
+            <div class="pallet-multi-select" id="io_palletCheckboxList"></div>
+          </div>
+          <div style="margin-top:8px; font-size:12.5px; color:var(--text-dim); display:flex; gap:18px; flex-wrap:wrap; background:rgba(255,122,41,0.05); padding:8px 12px; border-radius:2px; border:1px solid rgba(255,122,41,0.2);">
+            <span>Đã chọn: <b id="io_calc_pallets" style="color:var(--orange);">0</b> pallet</span>
+            <span>Tổng số lượng: <b id="io_calc_qty" style="color:var(--text);">0</b> thùng</span>
+            <span>Tổng trọng lượng: <b id="io_calc_wgt" style="color:var(--text);">0</b> kg</span>
+            <span>Tổng trị giá: <b id="io_calc_val" style="color:var(--orange);">0 đ</b></span>
+          </div>
+        </div>
+
+        <!-- Bảng chữ ký online -->
+        <div class="fitem full">
+          <label>Ký xác nhận online (Chữ ký nét trắng)</label>
+          <div class="sig-box">
+            <canvas id="sigCanvas" class="sig-canvas" width="450" height="150"></canvas>
+            <div class="sig-tools">
+              <button type="button" class="btn secondary small" id="sigClearBtn">Xóa chữ ký vẽ lại</button>
+              <span style="font-size:11px; color:var(--text-dim);">Dùng chuột hoặc cảm ứng ngón tay trên màn hình để ký</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="fitem full">
+          <label>Ảnh chụp tình trạng seal &amp; hàng hóa</label>
+          <div class="file-drop">
+            <input type="file" id="io_photo" accept="image/*" multiple>
+          </div>
+          <div class="photos" id="io_photoPreview" style="margin-top:8px;"></div>
+        </div>
+      </div>
+
+      <div class="form-actions">
+        <button type="button" class="btn" id="io_submit">+ Lưu phiếu giao nhận &amp; Chữ ký</button>
+        <button type="button" class="btn secondary" id="io_reset">Làm mới form</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Lịch sử phiếu nhập / xuất &amp; Ký nhận</div>
+      <div class="filter-row">
+        <input type="text" id="io_search" placeholder="Tìm theo số xe, số cont, mã pallet, tên người ký...">
+        <select id="io_filterType">
+          <option value="all">Tất cả</option>
+          <option value="in">Chỉ nhập kho</option>
+          <option value="out">Chỉ xuất kho</option>
+        </select>
+      </div>
+      <div class="io-list" id="ioList"></div>
+      <div id="ioEmpty" class="empty-note" style="display:none;">Chưa có phiếu nhập/xuất nào.</div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="imgModal">
+  <span class="modal-close" id="imgModalClose">&times;</span>
+  <img id="imgModalImg" src="" alt="Ảnh">
+</div>
+
+<div class="modal-bg" id="palletDetailModal">
+  <span class="modal-close" id="palletDetailClose">&times;</span>
+  <div class="modal-panel" id="palletDetailBody"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+/* ======================================================================
+   THREE.JS 3D WAREHOUSE
+   ====================================================================== */
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0c0e10);
+
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 2000);
+const hemi = new THREE.HemisphereLight(0xffffff, 0x222222, 0.9);
+scene.add(hemi);
+const dir1 = new THREE.DirectionalLight(0xffffff, 0.7);
+dir1.position.set(40,60,30);
+scene.add(dir1);
+const dir2 = new THREE.DirectionalLight(0x4d8fb5, 0.25);
+dir2.position.set(-30,20,-40);
+scene.add(dir2);
+
+let target = new THREE.Vector3(0,0,0);
+let radius = 60, theta = Math.PI/3.2, phi = Math.PI/3.6;
+function updateCamera(){
+  camera.position.x = target.x + radius*Math.sin(phi)*Math.sin(theta);
+  camera.position.z = target.z + radius*Math.sin(phi)*Math.cos(theta);
+  camera.position.y = target.y + radius*Math.cos(phi);
+  camera.lookAt(target);
+}
+
+let dragging=false, lastX=0, lastY=0;
+canvas.addEventListener('pointerdown', e=>{dragging=true; lastX=e.clientX; lastY=e.clientY; canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener('pointerup', ()=>dragging=false);
+canvas.addEventListener('pointerleave', ()=>dragging=false);
+canvas.addEventListener('pointermove', e=>{
+  if(!dragging) return;
+  const dx = e.clientX-lastX, dy = e.clientY-lastY;
+  lastX=e.clientX; lastY=e.clientY;
+  theta -= dx*0.006;
+  phi -= dy*0.006;
+  phi = Math.max(0.25, Math.min(Math.PI/2 - 0.02, phi));
+  updateCamera();
+});
+canvas.addEventListener('wheel', e=>{
+  e.preventDefault();
+  radius *= (1 + e.deltaY*0.001);
+  radius = Math.max(8, Math.min(300, radius));
+  updateCamera();
+}, {passive:false});
+
+function resize(){
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if(w<10||h<10) return;
+  renderer.setSize(w,h,false);
+  camera.aspect = w/h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(canvas);
+
+let sceneGroup = new THREE.Group();
+scene.add(sceneGroup);
+
+const levelColors = [0xff7a29, 0x4d8fb5, 0xe8b84b, 0x7fae7a, 0xb56d9a, 0x8b9098];
+let currentParams = null;
+let currentLayout = null;
+let currentInst = null;
+let currentFillCount = 0;
+let highlightLabel = null;
+let camTween = null;
+const highlight = {active:false, indices:[]};
+const EMPTY_SLOT_COLOR = 0x2b2f34;
+
+function slotBaseColor(idx, lvl){
+  return (idx < currentFillCount) ? levelColors[lvl % levelColors.length] : EMPTY_SLOT_COLOR;
+}
+
+function numberToLetters(n){
+  let s = '';
+  while(n > 0){
+    const m = (n - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+function lettersToNumber(letters){
+  let n = 0;
+  for(const ch of letters.toUpperCase()){
+    n = n * 26 + (ch.charCodeAt(0) - 64);
+  }
+  return n;
+}
+
+function palletWorldPos(r, c, lvl, p, layout){
+  const y = lvl * (p.plH + p.lvlGap) + p.plH / 2;
+  let x, z;
+  if(layout.alongLength){
+    x = p.wallGap + c * p.plL + p.plL / 2;
+    z = p.wallGap + layout.rowOffsets[r] + p.plW / 2;
+  } else {
+    z = p.wallGap + c * p.plL + p.plL / 2;
+    x = p.wallGap + layout.rowOffsets[r] + p.plW / 2;
+  }
+  return new THREE.Vector3(x, y, z);
+}
+
+function flyTo(newTarget, newRadius, duration){
+  camTween = {
+    start: performance.now(),
+    duration: duration || 650,
+    fromTarget: target.clone(),
+    toTarget: newTarget.clone(),
+    fromRadius: radius,
+    toRadius: newRadius
+  };
+}
+
+function makeTextSprite(text, color){
+  const cvs = document.createElement('canvas');
+  const ctx = cvs.getContext('2d');
+  const fontSize = 44;
+  ctx.font = `500 ${fontSize}px 'JetBrains Mono', monospace`;
+  const w = ctx.measureText(text).width + 24;
+  cvs.width = w; cvs.height = fontSize*1.4;
+  ctx.font = `500 ${fontSize}px 'JetBrains Mono', monospace`;
+  ctx.fillStyle = 'rgba(12,14,16,0.75)';
+  ctx.fillRect(0,0,cvs.width,cvs.height);
+  ctx.fillStyle = color;
+  ctx.textBaseline='middle';
+  ctx.fillText(text, 12, cvs.height/2);
+  const tex = new THREE.CanvasTexture(cvs);
+  const mat = new THREE.SpriteMaterial({map:tex, depthTest:false});
+  const spr = new THREE.Sprite(mat);
+  const scale = 0.011;
+  spr.scale.set(cvs.width*scale, cvs.height*scale, 1);
+  return spr;
+}
+
+function clamp0(v){ return isFinite(v) && v>0 ? v : 0; }
+function r2(v){ return Math.round(v*100)/100; }
+
+function computeRowLayout(usable, d, aisle){
+  if(d<=0 || usable<d-1e-9) return {offsets:[], A:0, note:'không đủ chỗ'};
+  if(usable < 2*d - 1e-9) return {offsets:[0], A:0, note:'chỉ đủ 1 dãy đơn'};
+  if(usable < 2*d + aisle - 1e-9) return {offsets:[0, usable-d], A:0, note:'chỉ đủ 2 dãy đơn'};
+  const A = Math.max(0, Math.floor((usable - aisle - 2*d) / (2*d + aisle) + 1e-9));
+  let offsets = [0];
+  let cursor = d;
+  for(let i=0;i<A;i++){
+    cursor += aisle;
+    offsets.push(cursor); cursor += d;
+    offsets.push(cursor); cursor += d;
+  }
+  cursor += aisle;
+  offsets.push(cursor);
+  return {offsets, A, note:null};
+}
+
+function computeLayout(p){
+  const usableL = Math.max(0, p.L - 2*p.wallGap);
+  const usableW = Math.max(0, p.W - 2*p.wallGap);
+  const usableH = Math.max(0, p.H - p.topGap);
+  const alongLength = p.orientation === 'length';
+  const rowDirUsable = alongLength ? usableL : usableW;
+  const spacingUsable = alongLength ? usableW : usableL;
+
+  const perRow = p.plL>0 ? Math.floor(rowDirUsable / p.plL) : 0;
+  const rowLayout = computeRowLayout(spacingUsable, p.plW, p.aisle);
+  const numRows = rowLayout.offsets.length;
+  const levelPitch = p.plH + p.lvlGap;
+  const levels = levelPitch>0 ? Math.floor(usableH / levelPitch) : 0;
+  const total = perRow * numRows * levels;
+
+  return {perRow, numRows, levels, total, rowOffsets: rowLayout.offsets, A: rowLayout.A,
+    note: rowLayout.note, usableL, usableW, usableH, spacingUsable, alongLength};
+}
+
+function readInputs(){
+  const orientEl = document.querySelector('input[name="orient"]:checked');
+  return {
+    orientation: orientEl ? orientEl.value : 'length',
+    L: clamp0(parseFloat(document.getElementById('whL').value)),
+    W: clamp0(parseFloat(document.getElementById('whW').value)),
+    H: clamp0(parseFloat(document.getElementById('whH').value)),
+    plL: clamp0(parseFloat(document.getElementById('plL').value)),
+    plW: clamp0(parseFloat(document.getElementById('plW').value)),
+    plH: clamp0(parseFloat(document.getElementById('plH').value)),
+    aisle: clamp0(parseFloat(document.getElementById('aisle').value)),
+    lvlGap: clamp0(parseFloat(document.getElementById('lvlGap').value)),
+    topGap: clamp0(parseFloat(document.getElementById('topGap').value)),
+    wallGap: clamp0(parseFloat(document.getElementById('wallGap').value)),
+    wgtPerPallet: clamp0(parseFloat(document.getElementById('wgtPerPallet').value)),
+    volPerPallet: clamp0(parseFloat(document.getElementById('volPerPallet').value)),
+  };
+}
+
+function buildScene(p, layout, fillCount){
+  while(sceneGroup.children.length) sceneGroup.remove(sceneGroup.children[0]);
+
+  currentParams = p;
+  currentLayout = layout;
+  currentInst = null;
+  highlight.active = false;
+  highlight.indices = [];
+  highlightLabel = null;
+
+  const L = p.L, W = p.W, H = p.H;
+  const floorGeo = new THREE.PlaneGeometry(L, W);
+  const floorMat = new THREE.MeshStandardMaterial({color:0x1a1d21, roughness:1});
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.rotation.x = -Math.PI/2;
+  floor.position.set(L/2, 0, W/2);
+  sceneGroup.add(floor);
+
+  const grid = new THREE.GridHelper(Math.max(L,W)*1.2, Math.round(Math.max(L,W)/2), 0x33383e, 0x252a2f);
+  grid.position.set(L/2, 0.01, W/2);
+  sceneGroup.add(grid);
+
+  const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(L,H,W));
+  const wire = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({color:0x4d8fb5, transparent:true, opacity:0.55}));
+  wire.position.set(L/2, H/2, W/2);
+  sceneGroup.add(wire);
+
+  const alongLength = layout.alongLength;
+
+  if(p.plL>0 && p.plW>0 && p.plH>0 && layout.perRow>0 && layout.numRows>0 && layout.levels>0){
+    const instCount = layout.perRow * layout.numRows * layout.levels;
+    const boxDims = alongLength ? [p.plL*0.92, p.plH*0.92, p.plW*0.92] : [p.plW*0.92, p.plH*0.92, p.plL*0.92];
+    const geo = new THREE.BoxGeometry(boxDims[0], boxDims[1], boxDims[2]);
+    const mat = new THREE.MeshStandardMaterial({roughness:0.6, metalness:0.05});
+    const inst = new THREE.InstancedMesh(geo, mat, instCount);
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    const emptyColor = 0x2b2f34;
+    const fCount = (typeof fillCount === 'number') ? fillCount : instCount;
+    let idx = 0;
+    for(let lvl=0; lvl<layout.levels; lvl++){
+      const cIdx = levelColors[lvl % levelColors.length];
+      const y = lvl*(p.plH+p.lvlGap) + p.plH/2;
+      for(let r=0; r<layout.numRows; r++){
+        for(let c=0; c<layout.perRow; c++){
+          let x, z;
+          if(alongLength){
+            x = p.wallGap + c*p.plL + p.plL/2;
+            z = p.wallGap + layout.rowOffsets[r] + p.plW/2;
+          } else {
+            z = p.wallGap + c*p.plL + p.plL/2;
+            x = p.wallGap + layout.rowOffsets[r] + p.plW/2;
+          }
+          dummy.position.set(x,y,z);
+          dummy.updateMatrix();
+          inst.setMatrixAt(idx, dummy.matrix);
+          color.set(idx < fCount ? cIdx : emptyColor);
+          inst.setColorAt(idx, color);
+          idx++;
+        }
+      }
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if(inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    sceneGroup.add(inst);
+    currentInst = inst;
+    currentFillCount = fCount;
+  }
+
+  target.set(L/2, H*0.3, W/2);
+  radius = Math.max(L,W,H)*1.15 + 5;
+  updateCamera();
+}
+
+function render(){
+  requestAnimationFrame(render);
+  if(camTween){
+    const t = Math.min(1, (performance.now() - camTween.start) / camTween.duration);
+    const e = 1 - Math.pow(1 - t, 3);
+    target.lerpVectors(camTween.fromTarget, camTween.toTarget, e);
+    radius = camTween.fromRadius + (camTween.toRadius - camTween.fromRadius) * e;
+    updateCamera();
+    if(t >= 1) camTween = null;
+  }
+
+  if(highlight.active && currentInst && currentLayout){
+    const pulse = (Math.sin(performance.now() * 0.006) + 1) / 2;
+    const rowsPerLevel = currentLayout.numRows * currentLayout.perRow;
+    const hi = new THREE.Color(0xffffff);
+    const tmp = new THREE.Color();
+    for(const idx of highlight.indices){
+      const lvl = Math.floor(idx / rowsPerLevel);
+      tmp.set(slotBaseColor(idx, lvl)).lerp(hi, 0.3 + 0.65 * pulse);
+      currentInst.setColorAt(idx, tmp);
+    }
+    currentInst.instanceColor.needsUpdate = true;
+  }
+
+  renderer.render(scene, camera);
+}
+
+function recalc(){
+  const p = readInputs();
+  const layout = computeLayout(p);
+
+  document.getElementById('outRows').textContent = layout.numRows;
+  document.getElementById('outPerRow').textContent = layout.perRow;
+  document.getElementById('outLevels').textContent = layout.levels;
+  document.getElementById('outTotal').textContent = layout.total.toLocaleString('vi-VN');
+  document.getElementById('outFormula').textContent = `${layout.numRows} × ${layout.perRow} × ${layout.levels}`;
+  document.getElementById('outPerRowNote').textContent = layout.alongLength ? 'theo chiều dài L' : 'theo chiều rộng W';
+
+  const hintEl = document.getElementById('searchHint');
+  if(layout.numRows > 0 && layout.perRow > 0 && layout.levels > 0){
+    hintEl.textContent = `Phạm vi — Dãy: A–${numberToLetters(layout.numRows)} · Cột: 1–${layout.perRow} · Tầng: 1–${layout.levels}`;
+  } else {
+    hintEl.textContent = 'Chưa có pallet nào.';
+  }
+
+  const actualCount = (typeof pallets !== 'undefined') ? pallets.filter(x=>!x.dateOut).length : 0;
+  const capacity = layout.total;
+  const fillCount = Math.min(actualCount, capacity);
+  const ratio = capacity>0 ? (actualCount/capacity*100) : 0;
+  document.getElementById('fillRatioText').textContent = capacity>0 ? `${ratio.toLocaleString('vi-VN',{maximumFractionDigits:1})}%` : '—';
+  document.getElementById('fillBarFill').style.width = Math.min(100, ratio) + '%';
+  document.getElementById('fillDetailNote').textContent = `${actualCount.toLocaleString('vi-VN')} / ${capacity.toLocaleString('vi-VN')} pallet đang lưu kho`;
+
+  buildScene(p, layout, fillCount);
+  resize();
+}
+
+function inStockOrderedList(){
+  return (typeof pallets !== 'undefined') ? pallets.filter(p=>!palletStatus(p).out) : [];
+}
+
+function getPalletSlotIndex(p){
+  if(!currentLayout || currentLayout.total <= 0) return null;
+  const list = inStockOrderedList();
+  const idx = list.findIndex(x=>x.id===p.id);
+  if(idx < 0 || idx >= currentLayout.total) return null;
+  return idx;
+}
+
+function slotIndexToRCL(idx){
+  const rowsPerLevel = currentLayout.numRows * currentLayout.perRow;
+  const lvl = Math.floor(idx / rowsPerLevel);
+  const rem = idx % rowsPerLevel;
+  const row = Math.floor(rem / currentLayout.perRow);
+  const col = rem % currentLayout.perRow;
+  return {row, col, lvl};
+}
+
+function locLabel(row, col, lvl){
+  return `${numberToLetters(row+1)}${col+1}-T${lvl+1}`;
+}
+
+function highlightSingleSlot(idx, label){
+  const {row, col, lvl} = slotIndexToRCL(idx);
+  highlight.active = true;
+  highlight.indices = [idx];
+  const pos = palletWorldPos(row, col, lvl, currentParams, currentLayout);
+  const topY = pos.y + currentParams.plH/2 + 0.6;
+  if(highlightLabel){ sceneGroup.remove(highlightLabel); highlightLabel = null; }
+  highlightLabel = makeTextSprite(label, '#ff2d55');
+  highlightLabel.position.set(pos.x, topY, pos.z);
+  sceneGroup.add(highlightLabel);
+  flyTo(new THREE.Vector3(pos.x, pos.y, pos.z), 18);
+}
+
+function clearHighlight(){
+  if(highlight.active && currentInst && currentLayout){
+    const rowsPerLevel = currentLayout.numRows * currentLayout.perRow;
+    for(const idx of highlight.indices){
+      const lvl = Math.floor(idx / rowsPerLevel);
+      currentInst.setColorAt(idx, new THREE.Color(slotBaseColor(idx, lvl)));
+    }
+    currentInst.instanceColor.needsUpdate = true;
+  }
+  highlight.active = false;
+  highlight.indices = [];
+  if(highlightLabel){ sceneGroup.remove(highlightLabel); highlightLabel = null; }
+  document.getElementById('searchMsg').textContent = '';
+  document.getElementById('searchResultCard').style.display = 'none';
+}
+
+/* ======================================================================
+   MỤC 2: RENDER CARD THÔNG TIN CHI TIẾT CHUẨN ĐÚNG THEO ẢNH
+   ====================================================================== */
+function renderSearchResultCard(p, locStr){
+  const card = document.getElementById('searchResultCard');
+  const st = palletStatus(p);
+  const amount = (p.qty||0)*(p.price||0);
+  const weight = (p.qty||0)*(p.unitWeight||0);
+  
+  let stText = st.out ? 'Đã xuất kho' : 'Đang tồn kho';
+  if(st.expiryState === 'expired') stText += ' · Đã hết hạn';
+  else if(st.expiryState === 'expiring') stText += ' · Sắp hết hạn';
+
+  card.innerHTML = `
+    <div class="src-title">
+      <span>${p.code}</span>
+      <span class="src-loc">${locStr || '—'}</span>
+    </div>
+    <div style="color:var(--text);font-weight:600;margin-bottom:6px;font-size:13px;">${p.name}</div>
+    <div class="src-row"><span>Trạng thái</span><b>${stText}</b></div>
+    <div class="src-row"><span>Số lượng</span><b>${p.qty} ${p.unit}</b></div>
+    <div class="src-row"><span>Trọng lượng</span><b>${weight.toLocaleString('vi-VN')} kg</b></div>
+    <div class="src-row"><span>Thành tiền</span><b>${fmtVND(amount)}</b></div>
+    <div class="src-row"><span>Hạn sử dụng</span><b>${fmtDate(p.expiry)}</b></div>
+
+    <div class="src-sec">
+      <div class="src-sec-label">GIAO NHẬN</div>
+      <div class="src-row"><span>Người nhận</span><b>${p.receiverName || '—'}</b></div>
+      <div class="src-row"><span>Người giao</span><b>${p.delivererName || '—'}</b></div>
+      <div class="src-row"><span>Biển số xe</span><b>${p.truckPlate || '—'}</b></div>
+      <div class="src-row"><span>Công ty giao</span><b>${p.company || '—'}</b></div>
+    </div>
+  `;
+  card.style.display = 'block';
+}
+
+function doSearch(){
+  const raw = document.getElementById('searchInput').value.trim();
+  const msgEl = document.getElementById('searchMsg');
+  if(!raw){ clearHighlight(); return; }
+
+  const q = raw.toLowerCase();
+  const allPallets = (typeof pallets !== 'undefined') ? pallets : [];
+  let matched = allPallets.find(p=>p.code.toLowerCase()===q);
+  if(!matched){
+    const candidates = allPallets.filter(p=>p.code.toLowerCase().includes(q));
+    if(candidates.length===1) matched = candidates[0];
+  }
+
+  if(matched){
+    const st = palletStatus(matched);
+    if(st.out){
+      clearHighlight();
+      msgEl.textContent = `Pallet ${matched.code} đã xuất kho.`;
+      msgEl.className = 'search-msg err';
+      renderSearchResultCard(matched, 'Đã xuất');
+      return;
+    }
+    const idx = getPalletSlotIndex(matched);
+    if(idx === null){
+      msgEl.textContent = `Pallet ${matched.code} đang vượt sức chứa 3D.`;
+      msgEl.className = 'search-msg err';
+      renderSearchResultCard(matched, 'Ngoài sơ đồ');
+      return;
+    }
+    const {row, col, lvl} = slotIndexToRCL(idx);
+    const label = locLabel(row, col, lvl);
+    highlightSingleSlot(idx, `${matched.code} · ${label}`);
+    msgEl.textContent = `Pallet ${matched.code} tại ${label}`;
+    msgEl.className = 'search-msg ok';
+    renderSearchResultCard(matched, label);
+    return;
+  }
+
+  // Tra cứu theo vị trí ví dụ: A1, A2-T1
+  const m = raw.match(/^([A-Za-z]+)\s*-?\s*(\d+)(?:\s*-?\s*[Tt]\s*(\d+))?$/);
+  if(m && currentLayout){
+    const rowIdx = lettersToNumber(m[1]) - 1;
+    const colIdx = parseInt(m[2], 10) - 1;
+    const lvlIdx = (m[3] !== undefined) ? parseInt(m[3], 10) - 1 : 0;
+    if(rowIdx < currentLayout.numRows && colIdx < currentLayout.perRow && lvlIdx < currentLayout.levels){
+      const rowsPerLevel = currentLayout.numRows * currentLayout.perRow;
+      const slotIdx = lvlIdx * rowsPerLevel + rowIdx * currentLayout.perRow + colIdx;
+      const list = inStockOrderedList();
+      const occ = list[slotIdx];
+      const lbl = locLabel(rowIdx, colIdx, lvlIdx);
+      highlightSingleSlot(slotIdx, lbl);
+      if(occ){
+        renderSearchResultCard(occ, lbl);
+        msgEl.textContent = `Vị trí ${lbl}: Có pallet ${occ.code}`;
+      } else {
+        document.getElementById('searchResultCard').style.display = 'none';
+        msgEl.textContent = `Vị trí ${lbl}: Ô còn trống.`;
+      }
+      msgEl.className = 'search-msg ok';
+      return;
+    }
+  }
+
+  msgEl.textContent = 'Không tìm thấy pallet hoặc vị trí nào khớp.';
+  msgEl.className = 'search-msg err';
+  document.getElementById('searchResultCard').style.display = 'none';
+}
+
+document.querySelectorAll('input[type="number"], input[type="radio"]').forEach(inp=>{
+  inp.addEventListener('input', recalc);
+});
+document.getElementById('searchBtn').addEventListener('click', doSearch);
+document.getElementById('searchClearBtn').addEventListener('click', clearHighlight);
+document.getElementById('searchInput').addEventListener('keydown', (e)=>{ if(e.key==='Enter') doSearch(); });
+
+window.addEventListener('load', ()=>{
+  initSignatureCanvas();
+  renderDocGrid();
+  recalc();
+  render();
+});
+
+/* ======================================================================
+   TABS SWITCHING
+   ====================================================================== */
+document.querySelectorAll('.tab-btn').forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(c=>c.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById(btn.dataset.tab).classList.add('active');
+    if(btn.dataset.tab === 'tab-warehouse') requestAnimationFrame(()=>{ resize(); recalc(); });
+    if(btn.dataset.tab === 'tab-pallets') renderPalletUI();
+    if(btn.dataset.tab === 'tab-io') { renderIoPalletCheckboxList(); renderIoUI(); }
+  });
+});
+
+function fmtVND(v){ return (Math.round(v||0)).toLocaleString('vi-VN') + ' đ'; }
+function fmtDate(iso){
+  if(!iso) return '—';
+  const [y,m,d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+}
+function todayISO(){
+  const d = new Date();
+  const off = d.getTimezoneOffset();
+  return new Date(d.getTime() - off*60000).toISOString().slice(0,10);
+}
+function daysBetween(isoStart, isoEnd){
+  if(!isoStart) return null;
+  const a = new Date(isoStart + 'T00:00:00');
+  const b = new Date((isoEnd || todayISO()) + 'T00:00:00');
+  return Math.max(0, Math.round((b-a) / 86400000));
+}
+function fileToDataURL(file){
+  return new Promise((resolve,reject)=>{
+    const r = new FileReader();
+    r.onload = ()=>resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+function openImgModal(src){
+  document.getElementById('imgModalImg').src = src;
+  document.getElementById('imgModal').classList.add('active');
+}
+document.getElementById('imgModalClose').addEventListener('click', ()=>{
+  document.getElementById('imgModal').classList.remove('active');
+});
+
+/* ======================================================================
+   MỤC 1: QUẢN LÝ CHỨNG TỪ & FILE ĐÍNH KÈM TỪNG LOẠI
+   ====================================================================== */
+const DOC_TYPES_CONFIG = ['Hóa đơn GTGT', 'Phiếu xuất kho', 'Phiếu nhập kho', 'Biên bản giao nhận', 'CO/CQ', 'Phiếu cân'];
+let docFilesState = {}; // { 'Hóa đơn GTGT': [{name, dataUrl}] }
+
+function renderDocGrid(){
+  const container = document.getElementById('pf_docGrid');
+  container.innerHTML = DOC_TYPES_CONFIG.map((type, idx)=>{
+    const files = docFilesState[type] || [];
+    const isChecked = files.length > 0 || (document.getElementById(`chk_doc_${idx}`) && document.getElementById(`chk_doc_${idx}`).checked);
+    return `
+      <div class="doc-card ${isChecked ? 'checked':''}" id="card_doc_${idx}">
+        <label class="doc-card-top">
+          <input type="checkbox" id="chk_doc_${idx}" value="${type}" ${isChecked ? 'checked':''} onchange="toggleDocCheck(${idx}, '${type}')">
+          <span>${type}</span>
+        </label>
+        <label class="doc-upload-btn">
+          <span>📎 Đính kèm tệp</span>
+          <input type="file" style="display:none;" multiple accept="image/*,.pdf,.doc,.docx" onchange="handleDocFileUpload(event, '${type}', ${idx})">
+        </label>
+        ${files.length ? `<div class="doc-file-badge">Đã đính kèm: ${files.length} tệp</div>`:''}
+      </div>
+    `;
+  }).join('');
+}
+
+function toggleDocCheck(idx, type){
+  const chk = document.getElementById(`chk_doc_${idx}`);
+  document.getElementById(`card_doc_${idx}`).classList.toggle('checked', chk.checked);
+}
+
+async function handleDocFileUpload(e, type, idx){
+  const files = Array.from(e.target.files || []);
+  if(!docFilesState[type]) docFilesState[type] = [];
+  for(const f of files){
+    try{
+      const dataUrl = await fileToDataURL(f);
+      docFilesState[type].push({name:f.name, dataUrl});
+    }catch(err){}
+  }
+  const chk = document.getElementById(`chk_doc_${idx}`);
+  if(chk) chk.checked = true;
+  renderDocGrid();
+}
+
+/* ======================================================================
+   QUẢN LÝ PALLET DATA & BATCHES
+   ====================================================================== */
+let pallets = [
+  {id:'p1', code:'PL-0001', name:'Milk Dutch Lady', dateIn:todayISO(), dateOut:'', qty:1, unit:'thùng', price:12000, unitWeight:500, expiry:'2026-09-06', note:'', receiverName:'Tuấn', delivererName:'Thư', truckPlate:'51F-55456', company:'AZ'},
+  {id:'p2', code:'PL-0002', name:'Nhựa PVC', dateIn:todayISO(), dateOut:'', qty:1, unit:'thùng', price:3000, unitWeight:358, expiry:'2026-09-13', note:'', receiverName:'Tuấn', delivererName:'Thư', truckPlate:'51F-55456', company:'AZ'}
+];
+let palletSeq = 3;
+
+function genPalletCode(){
+  let code;
+  do{
+    code = 'PL-' + String(palletSeq).padStart(4,'0');
+    palletSeq++;
+  } while(pallets.some(p=>p.code===code));
+  return code;
+}
+document.getElementById('pf_genCode').addEventListener('click', ()=>{
+  document.getElementById('pf_code').value = genPalletCode();
+});
+document.getElementById('pf_dateIn').value = todayISO();
+
+let pfSealPhotoBuffer = [];
+document.getElementById('pf_sealPhoto').addEventListener('change', async (e)=>{
+  for(const f of Array.from(e.target.files || [])){
+    try{ pfSealPhotoBuffer.push({name:f.name, dataUrl: await fileToDataURL(f)}); }catch(err){}
+  }
+  renderPfSealPreview();
+  e.target.value = '';
+});
+function renderPfSealPreview(){
+  const box = document.getElementById('pf_sealPreview');
+  box.innerHTML = pfSealPhotoBuffer.map((ph,i)=>
+    `<span style="position:relative; display:inline-block; margin-right:6px;">
+       <img class="thumb" src="${ph.dataUrl}" style="width:52px;height:52px;">
+       <span data-rmseal="${i}" style="position:absolute;top:-6px;right:-6px;background:#c94f4f;color:#fff;border-radius:50%;width:16px;height:16px;font-size:11px;line-height:16px;text-align:center;cursor:pointer;">×</span>
+     </span>`
+  ).join('');
+  box.querySelectorAll('[data-rmseal]').forEach(b=>{
+    b.addEventListener('click', ()=>{
+      pfSealPhotoBuffer.splice(parseInt(b.dataset.rmseal,10),1);
+      renderPfSealPreview();
+    });
+  });
+}
+
+function resetPalletForm(){
+  document.getElementById('pf_code').value = '';
+  document.getElementById('pf_name').value = '';
+  document.getElementById('pf_dateIn').value = todayISO();
+  document.getElementById('pf_dateOut').value = '';
+  document.getElementById('pf_qty').value = '100';
+  document.getElementById('pf_palletCount').value = '1';
+  document.getElementById('pf_unit').value = 'thùng';
+  document.getElementById('pf_price').value = '120000';
+  document.getElementById('pf_unitWeight').value = '1.3';
+  document.getElementById('pf_expiry').value = '';
+  document.getElementById('pf_note').value = '';
+  document.getElementById('pf_receiverName').value = '';
+  document.getElementById('pf_delivererName').value = '';
+  document.getElementById('pf_truckPlate').value = '';
+  document.getElementById('pf_company').value = '';
+  document.getElementById('pf_cccd').value = '';
+  document.getElementById('pf_onlineConfirm').value = '';
+  document.getElementById('pf_docOther').value = '';
+  docFilesState = {};
+  renderDocGrid();
+  pfSealPhotoBuffer = [];
+  renderPfSealPreview();
+  document.getElementById('pf_submit').textContent = '+ Thêm Pallet (Tự sinh mã con nếu chia lô)';
+  delete document.getElementById('pf_submit').dataset.editId;
+}
+document.getElementById('pf_reset').addEventListener('click', resetPalletForm);
+
+document.getElementById('pf_submit').addEventListener('click', ()=>{
+  let code = document.getElementById('pf_code').value.trim();
+  const name = document.getElementById('pf_name').value.trim();
+  const dateIn = document.getElementById('pf_dateIn').value;
+  const dateOut = document.getElementById('pf_dateOut').value;
+  const totalQty = parseFloat(document.getElementById('pf_qty').value) || 0;
+  const palletCount = parseInt(document.getElementById('pf_palletCount').value, 10) || 1;
+  const unit = document.getElementById('pf_unit').value.trim() || 'thùng';
+  const price = parseFloat(document.getElementById('pf_price').value) || 0;
+  const unitWeight = parseFloat(document.getElementById('pf_unitWeight').value) || 0;
+  const expiry = document.getElementById('pf_expiry').value;
+  const note = document.getElementById('pf_note').value.trim();
+  const receiverName = document.getElementById('pf_receiverName').value.trim();
+  const delivererName = document.getElementById('pf_delivererName').value.trim();
+  const truckPlate = document.getElementById('pf_truckPlate').value.trim();
+  const company = document.getElementById('pf_company').value.trim();
+  const cccd = document.getElementById('pf_cccd').value.trim();
+  const onlineConfirm = document.getElementById('pf_onlineConfirm').value.trim();
+  const docOther = document.getElementById('pf_docOther').value.trim();
+  const sealPhotos = pfSealPhotoBuffer.slice();
+
+  // Lấy danh sách doc types được tích
+  const checkedDocs = [];
+  DOC_TYPES_CONFIG.forEach((t, i)=>{
+    const el = document.getElementById(`chk_doc_${i}`);
+    if(el && el.checked) checkedDocs.push(t);
+  });
+
+  if(!name){ alert('Vui lòng nhập tên mặt hàng.'); return; }
+  if(!dateIn){ alert('Vui lòng nhập ngày vào kho.'); return; }
+  if(!code) code = genPalletCode();
+
+  const handover = {
+    receiverName, delivererName, truckPlate, company, cccd, onlineConfirm,
+    docTypes: checkedDocs,
+    docFiles: JSON.parse(JSON.stringify(docFilesState)),
+    docOther, sealPhotos
+  };
+
+  const editId = document.getElementById('pf_submit').dataset.editId;
+
+  if(editId){
+    const p = pallets.find(x=>x.id===editId);
+    if(p) Object.assign(p, {code,name,dateIn,dateOut,qty:totalQty,unit,price,unitWeight,expiry,note}, handover);
+  } else {
+    if(palletCount > 1){
+      const qtyPerPallet = Math.floor(totalQty / palletCount);
+      let remainder = totalQty % palletCount;
+      const parentBatch = code;
+
+      for(let i=1; i<=palletCount; i++){
+        const subCode = `${parentBatch}-${i}`;
+        const subQty = qtyPerPallet + (remainder > 0 ? 1 : 0);
+        if(remainder > 0) remainder--;
+
+        pallets.push(Object.assign({
+          id:'p'+Date.now()+Math.random().toString(36).slice(2,7),
+          code: subCode,
+          parentBatch: parentBatch,
+          batchIndex: `${i}/${palletCount}`,
+          name, dateIn, dateOut,
+          qty: subQty,
+          unit, price, unitWeight, expiry,
+          note: `${note ? note + ' | ' : ''}Thuộc lô ${parentBatch} (${i}/${palletCount})`
+        }, handover));
+      }
+    } else {
+      if(pallets.some(x=>x.code===code)){ alert('Mã pallet này đã tồn tại.'); return; }
+      pallets.push(Object.assign({
+        id:'p'+Date.now()+Math.random().toString(36).slice(2,7),
+        code, name, dateIn, dateOut, qty: totalQty, unit, price, unitWeight, expiry, note
+      }, handover));
+    }
+  }
+
+  resetPalletForm();
+  renderPalletUI();
+  renderIoPalletCheckboxList();
+});
+
+function palletStatus(p){
+  const out = !!p.dateOut;
+  const today = todayISO();
+  let expiryState = 'none';
+  if(p.expiry){
+    const daysLeft = daysBetween(today, p.expiry);
+    if(p.expiry < today) expiryState = 'expired';
+    else if(daysLeft !== null && daysLeft <= 30) expiryState = 'expiring';
+  }
+  return {out, expiryState};
+}
+
+function renderPalletUI(){
+  const search = document.getElementById('pf_search').value.trim().toLowerCase();
+  const filter = document.getElementById('pf_filterStatus').value;
+  const tbody = document.getElementById('palletTableBody');
+  tbody.innerHTML = '';
+
+  let list = pallets.slice().sort((a,b)=> (b.dateIn||'').localeCompare(a.dateIn||''));
+  if(search){
+    list = list.filter(p => p.code.toLowerCase().includes(search) || p.name.toLowerCase().includes(search) || (p.parentBatch && p.parentBatch.toLowerCase().includes(search)));
+  }
+  if(filter !== 'all'){
+    list = list.filter(p=>{
+      const st = palletStatus(p);
+      if(filter==='in') return !st.out;
+      if(filter==='out') return st.out;
+      if(filter==='expiring') return st.expiryState==='expiring';
+      if(filter==='expired') return st.expiryState==='expired';
+      return true;
+    });
+  }
+
+  document.getElementById('palletEmpty').style.display = list.length ? 'none' : 'block';
+
+  let totalWeight=0, totalValue=0, totalIn=0, totalExpiring=0, totalExpired=0;
+  for(const p of pallets){
+    totalWeight += (p.qty||0)*(p.unitWeight||0);
+    totalValue += (p.qty||0)*(p.price||0);
+    const st = palletStatus(p);
+    if(!st.out) totalIn++;
+    if(st.expiryState==='expiring') totalExpiring++;
+    if(st.expiryState==='expired') totalExpired++;
+  }
+  document.getElementById('palletSummary').innerHTML = `
+    <div class="summary-cell"><div class="stat-label">Tổng số pallet</div><div class="stat-value">${pallets.length}</div></div>
+    <div class="summary-cell"><div class="stat-label">Đang tồn kho</div><div class="stat-value">${totalIn}</div></div>
+    <div class="summary-cell"><div class="stat-label">Tổng trọng lượng</div><div class="stat-value">${totalWeight.toLocaleString('vi-VN')} kg</div></div>
+    <div class="summary-cell"><div class="stat-label">Tổng giá trị</div><div class="stat-value" style="font-size:16px;">${fmtVND(totalValue)}</div></div>
+    <div class="summary-cell"><div class="stat-label">Sắp hết hạn / Hết hạn</div><div class="stat-value" style="color:${(totalExpiring+totalExpired)?'var(--amber)':'var(--orange)'};">${totalExpiring} / ${totalExpired}</div></div>
+  `;
+
+  for(const p of list){
+    const weight = (p.qty||0)*(p.unitWeight||0);
+    const amount = (p.qty||0)*(p.price||0);
+    const days = daysBetween(p.dateIn, p.dateOut || null);
+    const st = palletStatus(p);
+    let statusPill = st.out ? `<span class="pill in" style="background:rgba(139,144,152,0.18);color:var(--text-dim);">Đã xuất</span>` : `<span class="pill ok">Đang tồn</span>`;
+    if(st.expiryState==='expired') statusPill += ` <span class="pill danger">Hết hạn</span>`;
+    else if(st.expiryState==='expiring') statusPill += ` <span class="pill warn">Sắp hết hạn</span>`;
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><b>${p.code}</b>${p.batchIndex ? ` <small style="color:var(--orange);">(${p.batchIndex})</small>`:''}</td>
+      <td style="white-space:normal; min-width:160px;">${p.name}</td>
+      <td>${fmtDate(p.dateIn)}</td>
+      <td>${p.dateOut ? fmtDate(p.dateOut) : '—'}</td>
+      <td>${p.qty}</td>
+      <td>${p.unit}</td>
+      <td>${fmtVND(p.price)}</td>
+      <td>${fmtVND(amount)}</td>
+      <td>${p.expiry ? fmtDate(p.expiry) : '—'}</td>
+      <td>${days===null?'—':days+' ngày'}</td>
+      <td>${weight.toLocaleString('vi-VN')}</td>
+      <td>${statusPill}</td>
+      <td>
+        <button type="button" class="btn secondary small" onclick="openPalletDetail('${p.id}')">Chi tiết</button>
+        <button type="button" class="btn danger small" onclick="deletePallet('${p.id}')">Xóa</button>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  }
+  recalc();
+}
+
+function deletePallet(id){
+  if(!confirm('Xóa pallet này?')) return;
+  pallets = pallets.filter(x=>x.id!==id);
+  renderPalletUI();
+  renderIoPalletCheckboxList();
+}
+
+function openPalletDetail(id){
+  const p = pallets.find(x=>x.id===id);
+  if(!p) return;
+  const weight = (p.qty||0)*(p.unitWeight||0);
+  const amount = (p.qty||0)*(p.price||0);
+  
+  let docListHtml = '—';
+  if(p.docTypes && p.docTypes.length){
+    docListHtml = p.docTypes.map(t=>{
+      const files = (p.docFiles && p.docFiles[t]) || [];
+      return `<div>• <b>${t}</b> ${files.length ? `(${files.length} tệp đính kèm)`:''}</div>`;
+    }).join('');
+  }
+
+  const photosHtml = (p.sealPhotos && p.sealPhotos.length)
+    ? p.sealPhotos.map(ph=>`<img src="${ph.dataUrl}" data-view="${ph.dataUrl}">`).join('')
+    : '<span style="color:var(--text-dim);">Chưa có ảnh seal.</span>';
+
+  document.getElementById('palletDetailBody').innerHTML = `
+    <h3>${p.code} — ${p.name}</h3>
+    ${p.parentBatch ? `<div><b style="color:var(--orange)">Lô gốc:</b> ${p.parentBatch} (Pallet thứ ${p.batchIndex})</div>` : ''}
+    <div><b>Số lượng:</b> ${p.qty} ${p.unit} &nbsp;|&nbsp; <b>Đơn giá:</b> ${fmtVND(p.price)} &nbsp;|&nbsp; <b>Thành tiền:</b> ${fmtVND(amount)}</div>
+    <div><b>Tổng khối lượng:</b> ${weight.toLocaleString('vi-VN')} kg &nbsp;|&nbsp; <b>Hạn SD:</b> ${p.expiry ? fmtDate(p.expiry) : '—'}</div>
+    <div class="dp-sec">
+      <div class="dp-sec-label">Thông tin giao nhận</div>
+      <div><b>Người giao / nhận:</b> ${p.delivererName || '—'} / ${p.receiverName || '—'}</div>
+      <div><b>Biển số xe:</b> ${p.truckPlate || '—'} &nbsp;|&nbsp; <b>Đơn vị:</b> ${p.company || '—'}</div>
+      <div style="margin-top:6px;"><b>Chứng từ kèm theo:</b><div style="padding-left:10px;margin-top:3px;">${docListHtml}</div></div>
+    </div>
+    <div class="dp-sec">
+      <div class="dp-sec-label">Ảnh seal / Pallet</div>
+      <div class="dp-photos">${photosHtml}</div>
+    </div>
+  `;
+  document.getElementById('palletDetailBody').querySelectorAll('[data-view]').forEach(img=>{
+    img.addEventListener('click', ()=>openImgModal(img.dataset.view));
+  });
+  document.getElementById('palletDetailModal').classList.add('active');
+}
+document.getElementById('palletDetailClose').addEventListener('click', ()=>{
+  document.getElementById('palletDetailModal').classList.remove('active');
+});
+
+document.getElementById('pf_search').addEventListener('input', renderPalletUI);
+document.getElementById('pf_filterStatus').addEventListener('change', renderPalletUI);
+document.getElementById('pf_export').addEventListener('click', ()=>{
+  if(!pallets.length){ alert('Chưa có dữ liệu.'); return; }
+  const headers = ['Mã pallet','Lô gốc','Mặt hàng','Ngày vào','Ngày ra','Số lượng','ĐVT','Đơn giá','Thành tiền','Trọng lượng (kg)'];
+  const rows = pallets.map(p=>[p.code, p.parentBatch||'', p.name, p.dateIn, p.dateOut||'', p.qty, p.unit, p.price, (p.qty||0)*(p.price||0), (p.qty||0)*(p.unitWeight||0)]);
+  const csv = [headers, ...rows].map(r => r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n');
+  const blob = new Blob(['\uFEFF'+csv], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = 'danh-sach-pallet.csv'; a.click();
+});
+
+/* ======================================================================
+   MỤC 3: FIX LỖI DANH SÁCH PALLET XUẤT NHẬP & CHỮ KÝ ONLINE
+   ====================================================================== */
+let ioRecords = [];
+let ioPhotoBuffer = [];
+let isDrawing = false;
+let sigHasDrawn = false;
+const sigCanvas = document.getElementById('sigCanvas');
+const sigCtx = sigCanvas.getContext('2d');
+
+function initSignatureCanvas(){
+  sigCtx.strokeStyle = "#ffffff";
+  sigCtx.lineWidth = 2.2;
+  sigCtx.lineCap = "round";
+  sigCtx.lineJoin = "round";
+
+  function startDraw(e){
+    isDrawing = true;
+    sigHasDrawn = true;
+    const rect = sigCanvas.getBoundingClientRect();
+    const x = (e.clientX || (e.touches && e.touches[0].clientX)) - rect.left;
+    const y = (e.clientY || (e.touches && e.touches[0].clientY)) - rect.top;
+    sigCtx.beginPath();
+    sigCtx.moveTo(x, y);
+  }
+  function drawing(e){
+    if(!isDrawing) return;
+    e.preventDefault();
+    const rect = sigCanvas.getBoundingClientRect();
+    const x = (e.clientX || (e.touches && e.touches[0].clientX)) - rect.left;
+    const y = (e.clientY || (e.touches && e.touches[0].clientY)) - rect.top;
+    sigCtx.lineTo(x, y);
+    sigCtx.stroke();
+  }
+  function stopDraw(){ isDrawing = false; }
+
+  sigCanvas.addEventListener('mousedown', startDraw);
+  sigCanvas.addEventListener('mousemove', drawing);
+  window.addEventListener('mouseup', stopDraw);
+
+  sigCanvas.addEventListener('touchstart', startDraw, {passive:false});
+  sigCanvas.addEventListener('touchmove', drawing, {passive:false});
+  sigCanvas.addEventListener('touchend', stopDraw);
+}
+
+function clearSignature(){
+  sigCtx.clearRect(0, 0, sigCanvas.width, sigCanvas.height);
+  sigHasDrawn = false;
+}
+document.getElementById('sigClearBtn').addEventListener('click', clearSignature);
+
+function renderIoPalletCheckboxList(){
+  const container = document.getElementById('io_palletCheckboxList');
+  const inStock = pallets.filter(p=>!palletStatus(p).out);
+  const searchQ = (document.getElementById('io_pallet_search')?.value || '').trim().toLowerCase();
+
+  let list = inStock;
+  if(searchQ){
+    list = list.filter(p => p.code.toLowerCase().includes(searchQ) || p.name.toLowerCase().includes(searchQ));
+  }
+
+  if(!list.length){
+    container.innerHTML = '<div style="font-size:12px;color:var(--text-dim);padding:10px;text-align:center;">Không có pallet khả dụng trong kho.</div>';
+    calcIoSelectionTotals();
+    return;
+  }
+
+  container.innerHTML = list.map(p=>`
+    <div class="pallet-pick-item" onclick="togglePickItem(event, '${p.id}')">
+      <input type="checkbox" name="io_selected_pallet" value="${p.id}" id="pick_p_${p.id}" onchange="calcIoSelectionTotals()">
+      <span style="font-weight:700;color:var(--orange);">${p.code}</span>
+      <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text);">${p.name}</span>
+      <span style="color:var(--text-dim);">${p.qty} ${p.unit}</span>
+      <span style="color:var(--text-dim);">${(p.qty*(p.unitWeight||0)).toLocaleString('vi-VN')} kg</span>
+      <span style="font-weight:600;color:var(--text);">${fmtVND(p.qty*(p.price||0))}</span>
+    </div>
+  `).join('');
+  calcIoSelectionTotals();
+}
+
+function togglePickItem(e, id){
+  if(e.target.tagName.toLowerCase() === 'input') return;
+  const cb = document.getElementById(`pick_p_${id}`);
+  if(cb){
+    cb.checked = !cb.checked;
+    calcIoSelectionTotals();
+  }
+}
+
+document.getElementById('io_pallet_search')?.addEventListener('input', renderIoPalletCheckboxList);
+document.getElementById('io_selectAll')?.addEventListener('click', ()=>{
+  document.querySelectorAll('input[name="io_selected_pallet"]').forEach(cb=>cb.checked=true);
+  calcIoSelectionTotals();
+});
+document.getElementById('io_deselectAll')?.addEventListener('click', ()=>{
+  document.querySelectorAll('input[name="io_selected_pallet"]').forEach(cb=>cb.checked=false);
+  calcIoSelectionTotals();
+});
+
+function calcIoSelectionTotals(){
+  const cbs = Array.from(document.querySelectorAll('input[name="io_selected_pallet"]:checked'));
+  document.querySelectorAll('.pallet-pick-item').forEach(item=>{
+    const cb = item.querySelector('input[type=checkbox]');
+    item.classList.toggle('selected', !!(cb && cb.checked));
+  });
+
+  let totalP = cbs.length;
+  let totalQ = 0;
+  let totalW = 0;
+  let totalV = 0;
+  cbs.forEach(cb=>{
+    const p = pallets.find(x=>x.id===cb.value);
+    if(p){
+      totalQ += (p.qty||0);
+      totalW += (p.qty||0)*(p.unitWeight||0);
+      totalV += (p.qty||0)*(p.price||0);
+    }
+  });
+  document.getElementById('io_calc_pallets').textContent = totalP;
+  document.getElementById('io_calc_qty').textContent = totalQ.toLocaleString('vi-VN');
+  document.getElementById('io_calc_wgt').textContent = totalW.toLocaleString('vi-VN');
+  document.getElementById('io_calc_val').textContent = fmtVND(totalV);
+}
+
+function nowLocalISO(){
+  const d = new Date();
+  const off = d.getTimezoneOffset();
+  return new Date(d.getTime()-off*60000).toISOString().slice(0,16);
+}
+document.getElementById('io_time').value = nowLocalISO();
+
+document.getElementById('io_photo').addEventListener('change', async (e)=>{
+  for(const f of Array.from(e.target.files || [])){
+    try{ ioPhotoBuffer.push({name:f.name, dataUrl: await fileToDataURL(f)}); }catch(err){}
+  }
+  renderPhotoPreview();
+  e.target.value = '';
+});
+function renderPhotoPreview(){
+  const box = document.getElementById('io_photoPreview');
+  box.innerHTML = ioPhotoBuffer.map((ph,i)=>
+    `<span style="position:relative; display:inline-block; margin-right:6px;">
+       <img class="thumb" src="${ph.dataUrl}" style="width:52px;height:52px;">
+       <span data-rm="${i}" style="position:absolute;top:-6px;right:-6px;background:#c94f4f;color:#fff;border-radius:50%;width:16px;height:16px;font-size:11px;line-height:16px;text-align:center;cursor:pointer;">×</span>
+     </span>`
+  ).join('');
+  box.querySelectorAll('[data-rm]').forEach(b=>{
+    b.addEventListener('click', ()=>{
+      ioPhotoBuffer.splice(parseInt(b.dataset.rm,10),1);
+      renderPhotoPreview();
+    });
+  });
+}
+
+function resetIoForm(){
+  document.getElementById('io_truck').value = '';
+  document.getElementById('io_cont').value = '';
+  document.getElementById('io_seal').value = '';
+  document.getElementById('io_person').value = '';
+  document.getElementById('io_cccd').value = '';
+  document.getElementById('io_time').value = nowLocalISO();
+  document.getElementById('io_note').value = '';
+  ioPhotoBuffer = [];
+  renderPhotoPreview();
+  clearSignature();
+  document.querySelectorAll('input[name="io_selected_pallet"]').forEach(cb=>cb.checked=false);
+  calcIoSelectionTotals();
+}
+document.getElementById('io_reset').addEventListener('click', resetIoForm);
+
+document.getElementById('io_submit').addEventListener('click', ()=>{
+  const type = document.querySelector('input[name="io_type"]:checked').value;
+  const contType = document.getElementById('io_contType').value;
+  const truck = document.getElementById('io_truck').value.trim();
+  const cont = document.getElementById('io_cont').value.trim();
+  const seal = document.getElementById('io_seal').value.trim();
+  const person = document.getElementById('io_person').value.trim();
+  const cccd = document.getElementById('io_cccd').value.trim();
+  const time = document.getElementById('io_time').value;
+  const note = document.getElementById('io_note').value.trim();
+
+  const selectedPalletIds = Array.from(document.querySelectorAll('input[name="io_selected_pallet"]:checked')).map(cb=>cb.value);
+  const selectedPallets = pallets.filter(p=>selectedPalletIds.includes(p.id));
+
+  if(!truck && !cont && !seal){ alert('Vui lòng nhập số xe, container hoặc số seal.'); return; }
+  if(!person){ alert('Vui lòng nhập tên người giao/nhận.'); return; }
+  if(!selectedPalletIds.length && !confirm('Chưa tích chọn pallet nào trong danh sách. Vẫn tiếp tục tạo phiếu?')) return;
+
+  const signatureData = sigHasDrawn ? sigCanvas.toDataURL('image/png') : null;
+  const totalVal = selectedPallets.reduce((s,p)=>s+((p.qty||0)*(p.price||0)), 0);
+  const totalWgt = selectedPallets.reduce((s,p)=>s+((p.qty||0)*(p.unitWeight||0)), 0);
+  const totalPallets = selectedPallets.length;
+
+  if(type === 'out'){
+    const outDate = time.slice(0,10);
+    selectedPallets.forEach(p=>{ p.dateOut = outDate; });
+  }
+
+  ioRecords.push({
+    id:'io'+Date.now()+Math.random().toString(36).slice(2,6),
+    type, contType, truck, cont, seal, person, cccd, time, note,
+    palletsInfo: selectedPallets.map(p=>({code:p.code, name:p.name, qty:p.qty, unit:p.unit})),
+    totalPallets, totalVal, totalWgt,
+    signature: signatureData,
+    photos: ioPhotoBuffer.slice()
+  });
+
+  resetIoForm();
+  renderPalletUI();
+  renderIoPalletCheckboxList();
+  renderIoUI();
+});
+
+function renderIoUI(){
+  const search = document.getElementById('io_search').value.trim().toLowerCase();
+  const filter = document.getElementById('io_filterType').value;
+  const list = document.getElementById('ioList');
+
+  let recs = ioRecords.slice().sort((a,b)=> (b.time||'').localeCompare(a.time||''));
+  if(search){
+    recs = recs.filter(r =>
+      r.truck.toLowerCase().includes(search) || r.cont.toLowerCase().includes(search) ||
+      r.seal.toLowerCase().includes(search) || r.person.toLowerCase().includes(search) ||
+      (r.palletsInfo && r.palletsInfo.some(p=>p.code.toLowerCase().includes(search))));
+  }
+  if(filter !== 'all') recs = recs.filter(r=>r.type===filter);
+
+  document.getElementById('ioEmpty').style.display = recs.length ? 'none' : 'block';
+
+  const totalIn = ioRecords.filter(r=>r.type==='in').length;
+  const totalOut = ioRecords.filter(r=>r.type==='out').length;
+  const totalSigs = ioRecords.filter(r=>r.signature).length;
+  document.getElementById('ioSummary').innerHTML = `
+    <div class="summary-cell"><div class="stat-label">Tổng số phiếu</div><div class="stat-value">${ioRecords.length}</div></div>
+    <div class="summary-cell"><div class="stat-label">Phiếu Nhập</div><div class="stat-value" style="color:var(--blue);">${totalIn}</div></div>
+    <div class="summary-cell"><div class="stat-label">Phiếu Xuất</div><div class="stat-value" style="color:var(--orange);">${totalOut}</div></div>
+    <div class="summary-cell"><div class="stat-label">Đã ký xác nhận</div><div class="stat-value">${totalSigs}</div></div>
+  `;
+
+  list.innerHTML = recs.map(r=>{
+    const typeBadge = r.type==='in' ? '<span class="pill in">Nhập kho</span>' : '<span class="pill out">Xuất kho</span>';
+    const dt = r.time ? r.time.replace('T',' ') : '—';
+    const photosHtml = r.photos.length
+      ? r.photos.map(ph=>`<img class="thumb" src="${ph.dataUrl}" data-view="${ph.dataUrl}">`).join('')
+      : '<span class="thumb-empty">Không<br>ảnh</span>';
+    const sigHtml = r.signature
+      ? `<div style="margin-top:6px;"><span style="font-size:10.5px;color:var(--text-dim);display:block;">CHỮ KÝ XÁC NHẬN:</span><img src="${r.signature}" style="max-height:48px;border:1px solid var(--line);background:#0a0c0e;border-radius:2px;cursor:pointer;" data-view="${r.signature}"></div>`
+      : '';
+    const palletListHtml = (r.palletsInfo && r.palletsInfo.length)
+      ? `<div style="color:var(--text);font-size:11.5px;margin-top:3px;">Pallet (${r.totalPallets}): ${r.palletsInfo.map(p=>`<b style="color:var(--orange);">${p.code}</b>`).join(', ')}</div>`
+      : '';
+
+    return `<div class="io-card">
+      <div class="photos">${photosHtml}</div>
+      <div class="io-meta">
+        <div class="io-title">${typeBadge} &nbsp; ${dt} &nbsp; <small style="color:var(--orange);">[${r.contType}]</small></div>
+        <div><b>Xe:</b> ${r.truck||'—'} &nbsp;|&nbsp; <b>Cont:</b> ${r.cont||'—'} &nbsp;|&nbsp; <b>Seal:</b> ${r.seal||'—'}</div>
+        <div><b>Người ký:</b> ${r.person} (CCCD: ${r.cccd})</div>
+        <div><b>Tổng trị giá:</b> <b style="color:var(--orange);">${fmtVND(r.totalVal)}</b> &nbsp;|&nbsp; <b>Tổng KL:</b> ${(r.totalWgt||0).toLocaleString('vi-VN')} kg</div>
+        ${palletListHtml}
+        ${sigHtml}
+        ${r.note ? `<div><b>Ghi chú:</b> ${r.note}</div>` : ''}
+      </div>
+      <div></div>
+      <div><button type="button" class="btn danger small" onclick="deleteIo('${r.id}')">Xóa</button></div>
+    </div>`;
+  }).join('');
+
+  list.querySelectorAll('[data-view]').forEach(img=>{
+    img.addEventListener('click', ()=>openImgModal(img.dataset.view));
+  });
+}
+
+function deleteIo(id){
+  if(!confirm('Xóa phiếu này?')) return;
+  ioRecords = ioRecords.filter(x=>x.id!==id);
+  renderIoUI();
+}
+
+document.getElementById('io_search').addEventListener('input', renderIoUI);
+document.getElementById('io_filterType').addEventListener('change', renderIoUI);
+
+renderPalletUI();
+renderIoPalletCheckboxList();
+renderIoUI();
+</script>
+</body>
+</html>

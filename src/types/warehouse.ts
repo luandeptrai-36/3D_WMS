@@ -1,0 +1,219 @@
+export type OrientMode = 'length' | 'width';
+
+export type WarehouseZoneId = 'normal' | 'material' | 'cold';
+export type WarehouseRule = 'FIFO' | 'LIFO' | 'FEFO';
+export type AbcClass = 'A' | 'B' | 'C';
+
+export interface WarehouseZoneMeta {
+  id: WarehouseZoneId;
+  label: string;
+  rule: WarehouseRule;
+  ruleTitle: string;
+  ruleDesc: string;
+  defaultStorageType: StorageType;
+}
+
+export interface WarehouseParams {
+  orientation: OrientMode;
+  L: number;
+  W: number;
+  H: number;
+  plL: number;
+  plW: number;
+  plH: number;
+  aisle: number;
+  lvlGap: number;
+  topGap: number;
+  wallGap: number;
+  wgtPerPallet: number;
+  volPerPallet: number;
+}
+
+export interface WarehouseLayout {
+  perRow: number;
+  numRows: number;
+  levels: number;
+  total: number;
+  rowOffsets: number[];
+  A: number;
+  note: string | null;
+  usableL: number;
+  usableW: number;
+  usableH: number;
+  spacingUsable: number;
+  alongLength: boolean;
+}
+
+export interface UploadedFileItem {
+  name: string;
+  dataUrl: string;
+}
+
+export type QcStatus = 'available' | 'quarantine' | 'locked';
+export type StorageType = 'normal' | 'cold' | 'fragile';
+
+export interface MovementLogEntry {
+  id: string;
+  time: string;
+  action: 'ASN_CREATED' | 'STAGING' | 'QC_PASSED' | 'QC_QUARANTINE' | 'PUT_AWAY' | 'RELOCATE' | 'CYCLE_COUNT' | 'OUTBOUND';
+  fromLoc: string;
+  toLoc: string;
+  actor: string;
+  note?: string;
+}
+
+export interface PalletRecord {
+  id: string;
+  code: string;
+  parentBatch?: string;
+  batchIndex?: string;
+  name: string;
+  dateIn: string;
+  dateOut: string;
+  qty: number;
+  unit: string;
+  price: number;
+  unitWeight: number;
+  expiry: string;
+  note: string;
+  receiverName: string;
+  delivererName: string;
+  truckPlate: string;
+  company: string;
+  cccd?: string;
+  onlineConfirm?: string;
+  docTypes?: string[];
+  docFiles?: Record<string, UploadedFileItem[]>;
+  docOther?: string;
+  sealPhotos?: UploadedFileItem[];
+  /** Explicit 3D rack slot index (0 .. capacity-1). Updated whenever moved in 3D. */
+  slotIndex?: number;
+
+  // WMS SOP-WMS-01 & ABC Lot / LPN fields
+  productGroup?: string;
+  abcClass?: AbcClass;
+  lpnCode?: string;
+  lotNumber?: string;
+  supplierLot?: string;
+  mfgDate?: string;
+  qcStatus?: QcStatus;
+  qcInspector?: string;
+  storageType?: StorageType;
+  asnCode?: string;
+  putAwayVerified?: boolean;
+  movementHistory?: MovementLogEntry[];
+}
+
+export type AsnStage =
+  | 'scheduled'
+  | 'staging'
+  | 'qc_done'
+  | 'putaway_ready'
+  | 'completed';
+
+export interface AsnRecord {
+  id: string;
+  asnCode: string;
+  poCode: string;
+  supplier: string;
+  productGroup?: string;
+  itemName: string;
+  expectedQty: number;
+  palletCount: number;
+  unit: string;
+  unitWeight: number;
+  unitVolume: number;
+  price: number;
+  dock: string;
+  eta: string;
+  storageType: StorageType;
+  truckPlate: string;
+  sealCode: string;
+  stage: AsnStage;
+  // Step 2: Staging & Anomaly
+  outerCondition: 'ok' | 'damaged';
+  anomalyNote: string;
+  anomalyPhotos: UploadedFileItem[];
+  // Step 3: QC & Lot
+  qcInspector: string;
+  lotNumber: string;
+  supplierLot: string;
+  mfgDate: string;
+  expiryDate: string;
+  passedQty: number;
+  failedQty: number;
+  // Step 4: LPN & PDA Scan
+  lpnList: string[];
+  scannedLpns: string[];
+  varianceConfirmed: boolean;
+  // Step 5: Put-away tracking
+  createdPalletIds: string[];
+  putAwayDoneIds: string[];
+}
+
+export interface CycleCountTask {
+  id: string;
+  createdAt: string;
+  palletId: string;
+  palletCode: string;
+  lpnCode: string;
+  lotNumber: string;
+  itemName: string;
+  locationCode: string;
+  bookQty: number;
+  countedQty: number | null;
+  status: 'pending' | 'counted_match' | 'variance_pending' | 'approved';
+  auditor: string;
+  note: string;
+}
+
+export interface IoPalletSummary {
+  code: string;
+  name: string;
+  qty: number;
+  unit: string;
+  lotNumber?: string;
+  lpnCode?: string;
+  expiry?: string;
+  abcClass?: AbcClass;
+}
+
+export interface IoRecord {
+  id: string;
+  type: 'in' | 'out';
+  strategy?: 'FEFO' | 'FIFO' | 'LIFO' | 'MANUAL';
+  contType: string;
+  truck: string;
+  cont: string;
+  seal: string;
+  person: string;
+  cccd: string;
+  time: string;
+  note: string;
+  palletsInfo: IoPalletSummary[];
+  totalPallets: number;
+  totalVal: number;
+  totalWgt: number;
+  signature: string | null;
+  photos: UploadedFileItem[];
+}
+
+export type InteractionMode = 'select' | 'drag' | 'simulate';
+export type CameraPreset = 'overview' | 'top' | 'aisle' | 'dock';
+export type ColorViewMode = 'level' | 'lotStatus' | 'abc';
+
+export interface PalletMoveCommand {
+  id: string;
+  kind: 'relocate' | 'inbound' | 'outbound';
+  palletId: string;
+  palletCode: string;
+  palletName: string;
+  fromSlot: number | null;
+  toSlot: number | null;
+}
+
+export interface SlotCoord {
+  row: number;
+  col: number;
+  lvl: number;
+}
