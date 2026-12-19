@@ -137,7 +137,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   const [showRacks, setShowRacks] = useState(true);
   const [simPlaying, setSimPlaying] = useState(false);
   const [simSpeed, setSimSpeed] = useState<1 | 2 | 4>(1);
-  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [dockCollapsed, setDockCollapsed] = useState(true);
+  const [dockHidden, setDockHidden] = useState(false);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const viewMenuRef = useRef<HTMLDivElement | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [hoveredInfo, setHoveredInfo] = useState<{
     label: string;
@@ -147,6 +150,44 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   const [activeMotionLabel, setActiveMotionLabel] = useState<string | null>(null);
   const [dragLevelOffset, setDragLevelOffset] = useState<number | null>(null);
   const [colorViewMode, setColorViewMode] = useState<ColorViewMode>('lotStatus');
+
+  // Keyboard shortcut: H to hide/show the entire bottom control dock
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'h' || e.key === 'H') {
+        setDockHidden((prev) => {
+          const next = !prev;
+          if (next) setViewMenuOpen(false);
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Close View menu popover when clicking outside
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+        setViewMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [viewMenuOpen]);
 
   // Refs synced with React state for zero-teardown 3D engine access
   const stateRef = useRef({
@@ -916,8 +957,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           const pal = stateRef.current.pallets.find((x) => x.id === selId);
           const { row, col, lvl } = slotIndexToRCL(s, l);
           labelText = pal
-            ? `${pal.code} · ${locLabel(row, col, lvl)}`
-            : locLabel(row, col, lvl);
+            ? `${pal.code} · ${locLabel(row, col, lvl, stateRef.current.zoneId)}`
+            : locLabel(row, col, lvl, stateRef.current.zoneId);
         }
       }
 
@@ -982,7 +1023,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           row,
           col,
           lvl,
-          label: locLabel(row, col, lvl),
+          label: locLabel(row, col, lvl, stateRef.current.zoneId),
           slotPos,
           aisleStand,
           engageStand,
@@ -1230,7 +1271,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       if (focusSlot !== null && focusSlot >= 0 && focusSlot < l.total) {
         const { row, col, lvl } = slotIndexToRCL(focusSlot, l);
         const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
-        const slotLbl = locLabel(row, col, lvl);
+        const slotLbl = locLabel(row, col, lvl, stateRef.current.zoneId);
 
         const boxGeo = new THREE.BoxGeometry(dims.dx * 1.04, dims.dy * 1.04, dims.dz * 1.04);
         slotBeaconMat = new THREE.MeshBasicMaterial({
@@ -1271,7 +1312,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         );
         dstEdges.position.copy(pos);
         motionVisualGroup.add(dstEdges);
-        const dstSpr = createLabelSprite(`ĐẶT VÀO · ${locLabel(row, col, lvl)}`, '#22d3ee');
+        const dstSpr = createLabelSprite(
+          `ĐẶT VÀO · ${locLabel(row, col, lvl, stateRef.current.zoneId)}`,
+          '#22d3ee'
+        );
         dstSpr.position.set(pos.x, pos.y + dims.dy / 2 + 0.85, pos.z);
         motionVisualGroup.add(dstSpr);
       }
@@ -1521,7 +1565,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               isOccupied ? 0xf59e0b : 0x22d3ee
             );
             callbacksRef.current.setHoveredInfo({
-              label: `Thả vào: ${locLabel(row, col, lvl)}`,
+              label: `Thả vào: ${locLabel(row, col, lvl, stateRef.current.zoneId)}`,
               palletCode: dragState.pallet.code,
               palletName: isOccupied ? 'Sẽ hoán đổi vị trí' : 'Vị trí trống',
             });
@@ -1543,7 +1587,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const pal = occupiedSlotToPallet.get(slotIdx);
         domEl.style.cursor = pal || stateRef.current.pickingDestinationFor ? 'pointer' : 'grab';
         callbacksRef.current.setHoveredInfo({
-          label: locLabel(row, col, lvl),
+          label: locLabel(row, col, lvl, stateRef.current.zoneId),
           palletCode: pal?.code,
           palletName: pal?.name,
         });
@@ -1971,6 +2015,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   useEffect(() => {
     engineRef.current?.rebuildScene();
   }, [
+    zoneId,
     params,
     layout,
     pallets,
@@ -2009,7 +2054,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     selectedSlot !== null && layout.total > 0
       ? (() => {
           const { row, col, lvl } = slotIndexToRCL(selectedSlot, layout);
-          return locLabel(row, col, lvl);
+          return locLabel(row, col, lvl, zoneId);
         })()
       : null;
 
@@ -2172,229 +2217,352 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         )}
       </div>
 
-      {/* Collapsible Bottom Control Dock */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-[min(940px,95%)] flex flex-col items-center pointer-events-none">
-        <button
-          type="button"
-          onClick={() => setDockCollapsed((v) => !v)}
-          className="pointer-events-auto inline-flex items-center gap-1.5 bg-white/95 border border-b-0 border-[#cbd5e1] rounded-t-lg px-3 py-1 text-[11px] font-medium text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+      {/* Top-Right Compact View Mode Popover (separated from bottom action dock) */}
+      {!dockHidden && (
+        <div
+          ref={viewMenuRef}
+          className="pointer-events-none absolute top-3.5 right-3.5 z-10 flex flex-col items-end gap-1.5"
         >
-          {dockCollapsed ? (
-            <>
-              <ChevronUp className="w-3.5 h-3.5" />
-              Hiện điều khiển 3D
-            </>
-          ) : (
-            <>
-              <ChevronDown className="w-3.5 h-3.5" />
-              Thu gọn điều khiển
-            </>
-          )}
-        </button>
-
-        {!dockCollapsed && (
-          <div className="pointer-events-auto w-full bg-white/95 border border-[#cbd5e1] rounded-xl shadow-md px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-            {/* Interaction Mode Switcher */}
-            <div className="flex items-center gap-1 bg-[#f1f5f9] p-1 rounded-lg border border-[#e2e8f0]">
-              <button
-                type="button"
-                onClick={() => {
-                  setInteractionMode('select');
-                  setSimPlaying(false);
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  interactionMode === 'select'
-                    ? 'bg-[#0f766e] text-white font-semibold'
-                    : 'text-[#475569] hover:text-[#0f172a]'
-                }`}
-              >
-                <Move className="w-3.5 h-3.5" />
-                Chọn &amp; Chuyển
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setInteractionMode('drag');
-                  setPickingDestinationFor(null);
-                  setSimPlaying(false);
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  interactionMode === 'drag'
-                    ? 'bg-[#0f766e] text-white font-semibold'
-                    : 'text-[#475569] hover:text-[#0f172a]'
-                }`}
-              >
-                <Hand className="w-3.5 h-3.5" />
-                Kéo thả 3D
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setInteractionMode('simulate');
-                  setPickingDestinationFor(null);
-                  setSimPlaying(true);
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  interactionMode === 'simulate'
-                    ? 'bg-[#0f766e] text-white font-semibold'
-                    : 'text-[#475569] hover:text-[#0f172a]'
-                }`}
-              >
-                <Truck className="w-3.5 h-3.5" />
-                Mô phỏng xe nâng
-              </button>
-            </div>
-
-            {/* Drag tier selector when in Drag 3D mode */}
-            {interactionMode === 'drag' && dragLevelOffset !== null && (
-              <div className="flex items-center gap-1 text-[11px] font-mono-tabular font-semibold text-[#0284c7]">
-                <span>Tầng đang kéo: T{dragLevelOffset + 1}</span>
-              </div>
+          <button
+            type="button"
+            onClick={() => setViewMenuOpen((v) => !v)}
+            className={`pointer-events-auto inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium border backdrop-blur-md shadow-sm cursor-pointer transition-colors ${
+              viewMenuOpen
+                ? 'bg-[#0f766e] border-[#0f766e] text-white'
+                : 'bg-white/80 hover:bg-white/95 border-[#cbd5e1]/80 text-[#334155]'
+            }`}
+            title="Chế độ xem, màu sắc, khung kệ và góc camera"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>Chế độ xem</span>
+            {viewMenuOpen ? (
+              <ChevronUp className="w-3 h-3 opacity-80" />
+            ) : (
+              <ChevronDown className="w-3 h-3 opacity-80" />
             )}
+          </button>
 
-            {/* Motion & Inbound/Outbound Truck + Forklift Actions */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onQuickInbound3D}
-                className="inline-flex items-center gap-1.5 bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                title="Xe tải chở pallet mới tới bãi và xe nâng 3D tự động nhập vào vị trí tối ưu"
-              >
-                <PackagePlus className="w-3.5 h-3.5" />
-                Nhập hàng
-              </button>
+          {viewMenuOpen && (
+            <div className="pointer-events-auto w-48 bg-white/85 backdrop-blur-md border border-[#cbd5e1]/80 rounded-xl shadow-sm p-2 space-y-2 text-xs">
+              <div className="space-y-1">
+                <div className="px-1.5 text-[10px] font-medium uppercase tracking-wide text-[#64748b]">
+                  Hiển thị
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setColorViewMode((m) =>
+                      m === 'lotStatus' ? 'abc' : m === 'abc' ? 'level' : 'lotStatus'
+                    )
+                  }
+                  className={`w-full inline-flex items-center justify-between h-7 px-2 rounded-md border text-xs whitespace-nowrap cursor-pointer transition-colors ${
+                    colorViewMode !== 'level'
+                      ? 'bg-[#f0fdfa] border-[#0f766e]/50 text-[#0f766e] font-medium'
+                      : 'bg-white/70 hover:bg-[#f1f5f9] border-[#cbd5e1]/80 text-[#334155]'
+                  }`}
+                  title="Đổi chế độ màu: Trạng thái lô / Nhóm ABC (80/20) / Theo tầng"
+                >
+                  <span>
+                    {colorViewMode === 'lotStatus'
+                      ? 'Màu: Trạng thái lô'
+                      : colorViewMode === 'abc'
+                      ? 'Màu: Nhóm ABC'
+                      : 'Màu: Theo tầng'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRacks((v) => !v)}
+                  className={`w-full inline-flex items-center gap-1.5 h-7 px-2 rounded-md border text-xs whitespace-nowrap cursor-pointer transition-colors ${
+                    showRacks
+                      ? 'bg-[#f0fdfa] border-[#0f766e]/50 text-[#0f766e] font-medium'
+                      : 'bg-white/70 hover:bg-[#f1f5f9] border-[#cbd5e1]/80 text-[#64748b]'
+                  }`}
+                  title="Bật/tắt khung kệ thép"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Khung kệ</span>
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={onQuickOutbound3D}
-                className="inline-flex items-center gap-1.5 bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                title="Xe nâng 3D tự tới vị trí lấy pallet theo đúng nguyên tắc FIFO/LIFO/FEFO bỏ lên xe tải xuất hàng"
-              >
-                <PackageMinus className="w-3.5 h-3.5" />
-                Xuất hàng
-              </button>
+              <div className="h-px bg-[#cbd5e1]/70" />
 
-              <button
-                type="button"
-                onClick={() => {
-                  setSimPlaying(false);
-                  setPickingDestinationFor(null);
-                  engineRef.current?.resetAnimations();
-                  onClearRacks3D();
-                }}
-                className="inline-flex items-center gap-1.5 bg-[#fef2f2] hover:bg-[#fee2e2] border border-[#fecaca] text-[#b91c1c] font-semibold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                title="Xóa sạch toàn bộ các cục hàng đang xếp trên kệ 3D trong khu vực này"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Clear kệ
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSimPlaying((p) => !p)}
-                className="inline-flex items-center gap-1.5 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] font-medium px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                title="Chạy hoặc tạm dừng xe nâng tự động luân chuyển pallet"
-              >
-                {simPlaying ? <Pause className="w-3.5 h-3.5 text-[#0f766e]" /> : <Play className="w-3.5 h-3.5 text-[#0f766e]" />}
-                {simPlaying ? 'Tạm dừng' : 'Tự chạy'}
-              </button>
-
-              <button
-                type="button"
-                onClick={triggerDemoRelocate}
-                className="inline-flex items-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] font-medium px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                title="Di chuyển một pallet sang ô trống bằng xe nâng 3D"
-              >
-                <ArrowRightLeft className="w-3.5 h-3.5" />
-                Đổi ô 3D
-              </button>
-
-              <div className="flex items-center border border-[#cbd5e1] rounded-lg bg-[#f8fafc] overflow-hidden">
-                {([1, 2, 4] as const).map((sp) => (
+              <div className="space-y-1">
+                <div className="px-1.5 text-[10px] font-medium uppercase tracking-wide text-[#64748b]">
+                  Góc nhìn
+                </div>
+                <div className="grid grid-cols-2 gap-1">
                   <button
-                    key={sp}
                     type="button"
-                    onClick={() => setSimSpeed(sp)}
-                    className={`px-2 py-1 text-[11px] font-mono-tabular cursor-pointer transition-colors ${
-                      simSpeed === sp
-                        ? 'bg-[#0f766e] text-white font-semibold'
-                        : 'text-[#64748b] hover:text-[#0f172a]'
-                    }`}
+                    onClick={() => engineRef.current?.applyPreset('overview')}
+                    className="inline-flex items-center justify-center gap-1 h-7 px-2 rounded-md border border-[#cbd5e1]/80 bg-white/70 hover:bg-[#f1f5f9] text-[#334155] text-xs whitespace-nowrap cursor-pointer transition-colors"
                   >
-                    {sp}x
+                    <RotateCcw className="w-3 h-3" />
+                    Tổng quan
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.applyPreset('top')}
+                    className="inline-flex items-center justify-center h-7 px-2 rounded-md border border-[#cbd5e1]/80 bg-white/70 hover:bg-[#f1f5f9] text-[#334155] text-xs whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    Từ trên
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.applyPreset('aisle')}
+                    className="inline-flex items-center justify-center h-7 px-2 rounded-md border border-[#cbd5e1]/80 bg-white/70 hover:bg-[#f1f5f9] text-[#334155] text-xs whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    Lối đi
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.applyPreset('dock')}
+                    className="inline-flex items-center justify-center h-7 px-2 rounded-md border border-[#cbd5e1]/80 bg-white/70 hover:bg-[#f1f5f9] text-[#334155] text-xs whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    Bãi xuất
+                  </button>
+                </div>
               </div>
             </div>
+          )}
+        </div>
+      )}
 
-            {/* Camera, Color Mode & Rack Visibility */}
-            <div className="flex items-center gap-1">
+      {/* Collapsible Bottom Control Dock (Collapsed by default, press H to toggle) */}
+      {!dockHidden && (
+        <div className="pointer-events-none absolute bottom-2.5 inset-x-3 z-10 flex flex-col items-center gap-1">
+          {/* Drag tier badge when dragging in 3D */}
+          {interactionMode === 'drag' && dragLevelOffset !== null && (
+            <div className="pointer-events-none bg-white/80 backdrop-blur-md border border-[#cbd5e1]/70 rounded-md px-2 py-0.5 text-[11px] font-mono-tabular font-semibold text-[#0284c7] shadow-xs">
+              Tầng đang kéo: Tầng {String(dragLevelOffset + 1).padStart(2, '0')}
+            </div>
+          )}
+
+          {dockCollapsed ? (
+            /* Slim Collapsed Bar (<= 44px) */
+            <div className="pointer-events-auto max-w-full overflow-x-auto h-10 bg-white/80 backdrop-blur-md border border-[#cbd5e1]/80 rounded-xl shadow-sm px-2 flex items-center gap-1.5 flex-nowrap">
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('select');
+                    setSimPlaying(false);
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                    interactionMode === 'select'
+                      ? 'bg-[#0f766e] border-[#0f766e] text-white font-semibold'
+                      : 'bg-transparent border-transparent text-[#475569] hover:bg-[#f1f5f9]/80 hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Move className="w-3.5 h-3.5" />
+                  Chọn &amp; Chuyển
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('drag');
+                    setPickingDestinationFor(null);
+                    setSimPlaying(false);
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                    interactionMode === 'drag'
+                      ? 'bg-[#0f766e] border-[#0f766e] text-white font-semibold'
+                      : 'bg-transparent border-transparent text-[#475569] hover:bg-[#f1f5f9]/80 hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Hand className="w-3.5 h-3.5" />
+                  Kéo thả 3D
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('simulate');
+                    setPickingDestinationFor(null);
+                    setSimPlaying(true);
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                    interactionMode === 'simulate'
+                      ? 'bg-[#0f766e] border-[#0f766e] text-white font-semibold'
+                      : 'bg-transparent border-transparent text-[#475569] hover:bg-[#f1f5f9]/80 hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  Mô phỏng xe nâng
+                </button>
+              </div>
+
+              <div className="w-px h-5 bg-[#cbd5e1]/80 shrink-0 mx-0.5" />
+
               <button
                 type="button"
-                onClick={() =>
-                  setColorViewMode((m) =>
-                    m === 'lotStatus' ? 'abc' : m === 'abc' ? 'level' : 'lotStatus'
-                  )
-                }
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  colorViewMode !== 'level'
-                    ? 'bg-[#f0fdfa] border-[#0f766e] text-[#0f766e] font-medium'
-                    : 'bg-[#f8fafc] border-[#cbd5e1] text-[#475569]'
-                }`}
-                title="Đổi chế độ màu: Trạng thái lô / Nhóm ABC (80/20) / Theo tầng"
+                onClick={() => setDockCollapsed(false)}
+                className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs font-medium border border-[#cbd5e1]/80 bg-white/70 hover:bg-[#f1f5f9] text-[#334155] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="Mở rộng thanh điều khiển (nhấn H để ẩn/hiện)"
               >
-                {colorViewMode === 'lotStatus'
-                  ? 'Màu: Trạng thái lô'
-                  : colorViewMode === 'abc'
-                  ? 'Màu: Nhóm ABC'
-                  : 'Màu: Theo tầng'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowRacks((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  showRacks
-                    ? 'bg-[#eff6ff] border-[#0284c7] text-[#0369a1] font-medium'
-                    : 'bg-[#f8fafc] border-[#cbd5e1] text-[#64748b]'
-                }`}
-                title="Bật/tắt khung kệ thép"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                Khung kệ
-              </button>
-              <button
-                type="button"
-                onClick={() => engineRef.current?.applyPreset('overview')}
-                className="inline-flex items-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Tổng quan
-              </button>
-              <button
-                type="button"
-                onClick={() => engineRef.current?.applyPreset('top')}
-                className="bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Từ trên
-              </button>
-              <button
-                type="button"
-                onClick={() => engineRef.current?.applyPreset('aisle')}
-                className="bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Lối đi
-              </button>
-              <button
-                type="button"
-                onClick={() => engineRef.current?.applyPreset('dock')}
-                className="bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Bãi xuất
+                <ChevronUp className="w-3.5 h-3.5" />
+                Mở rộng
               </button>
             </div>
-          </div>
-        )}
-      </div>
+          ) : (
+            /* Expanded Single-Row Bar (3 labeled groups + Collapse button) */
+            <div className="pointer-events-auto max-w-full overflow-x-auto bg-white/80 backdrop-blur-md border border-[#cbd5e1]/80 rounded-xl shadow-sm px-2.5 py-1.5 flex items-center gap-2.5 flex-nowrap">
+              {/* Group 1: Chế độ */}
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[10px] font-medium text-[#64748b] uppercase tracking-wide mr-1 hidden xl:inline select-none">
+                  Chế độ
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('select');
+                    setSimPlaying(false);
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                    interactionMode === 'select'
+                      ? 'bg-[#0f766e] border-[#0f766e] text-white font-semibold'
+                      : 'bg-white/60 border-[#cbd5e1]/70 text-[#475569] hover:bg-[#f1f5f9] hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Move className="w-3.5 h-3.5" />
+                  Chọn &amp; Chuyển
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('drag');
+                    setPickingDestinationFor(null);
+                    setSimPlaying(false);
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                    interactionMode === 'drag'
+                      ? 'bg-[#0f766e] border-[#0f766e] text-white font-semibold'
+                      : 'bg-white/60 border-[#cbd5e1]/70 text-[#475569] hover:bg-[#f1f5f9] hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Hand className="w-3.5 h-3.5" />
+                  Kéo thả 3D
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('simulate');
+                    setPickingDestinationFor(null);
+                    setSimPlaying(true);
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                    interactionMode === 'simulate'
+                      ? 'bg-[#0f766e] border-[#0f766e] text-white font-semibold'
+                      : 'bg-white/60 border-[#cbd5e1]/70 text-[#475569] hover:bg-[#f1f5f9] hover:text-[#0f172a]'
+                  }`}
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  Mô phỏng xe nâng
+                </button>
+              </div>
+
+              <div className="w-px h-5 bg-[#cbd5e1]/80 shrink-0" />
+
+              {/* Group 2: Thao tác kho */}
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[10px] font-medium text-[#64748b] uppercase tracking-wide mr-1 hidden xl:inline select-none">
+                  Thao tác kho
+                </span>
+                <button
+                  type="button"
+                  onClick={onQuickInbound3D}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0284c7] hover:bg-[#0369a1] border border-[#0284c7] text-white font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  title="Xe tải chở pallet mới tới bãi và xe nâng 3D tự động nhập vào vị trí tối ưu"
+                >
+                  <PackagePlus className="w-3.5 h-3.5" />
+                  Nhập hàng
+                </button>
+                <button
+                  type="button"
+                  onClick={onQuickOutbound3D}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0f766e] hover:bg-[#0d9488] border border-[#0f766e] text-white font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  title="Xe nâng 3D tự tới vị trí lấy pallet theo đúng nguyên tắc FIFO/LIFO/FEFO bỏ lên xe tải xuất hàng"
+                >
+                  <PackageMinus className="w-3.5 h-3.5" />
+                  Xuất hàng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSimPlaying(false);
+                    setPickingDestinationFor(null);
+                    engineRef.current?.resetAnimations();
+                    onClearRacks3D();
+                  }}
+                  className="ml-2.5 inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#fef2f2]/85 hover:bg-[#fee2e2] border border-[#fecaca] text-[#b91c1c] font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  title="Xóa sạch toàn bộ các cục hàng đang xếp trên kệ 3D trong khu vực này"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear kệ
+                </button>
+              </div>
+
+              <div className="w-px h-5 bg-[#cbd5e1]/80 shrink-0" />
+
+              {/* Group 3: Mô phỏng */}
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[10px] font-medium text-[#64748b] uppercase tracking-wide mr-1 hidden xl:inline select-none">
+                  Mô phỏng
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSimPlaying((p) => !p)}
+                  className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-white/60 hover:bg-[#f1f5f9] border border-[#cbd5e1]/70 text-[#334155] font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  title="Chạy hoặc tạm dừng xe nâng tự động luân chuyển pallet"
+                >
+                  {simPlaying ? (
+                    <Pause className="w-3.5 h-3.5 text-[#0f766e]" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 text-[#0f766e]" />
+                  )}
+                  {simPlaying ? 'Tạm dừng' : 'Tự chạy'}
+                </button>
+                <button
+                  type="button"
+                  onClick={triggerDemoRelocate}
+                  className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-white/60 hover:bg-[#f1f5f9] border border-[#cbd5e1]/70 text-[#334155] font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  title="Di chuyển một pallet sang ô trống bằng xe nâng 3D"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5" />
+                  Đổi ô 3D
+                </button>
+                <div className="flex items-center h-7 border border-[#cbd5e1]/70 rounded-md bg-white/60 overflow-hidden shrink-0">
+                  {([1, 2, 4] as const).map((sp) => (
+                    <button
+                      key={sp}
+                      type="button"
+                      onClick={() => setSimSpeed(sp)}
+                      className={`h-full px-1.5 text-[11px] font-mono-tabular cursor-pointer transition-colors ${
+                        simSpeed === sp
+                          ? 'bg-[#0f766e] text-white font-semibold'
+                          : 'text-[#64748b] hover:text-[#0f172a]'
+                      }`}
+                    >
+                      {sp}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="w-px h-5 bg-[#cbd5e1]/80 shrink-0" />
+
+              <button
+                type="button"
+                onClick={() => setDockCollapsed(true)}
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs font-medium border border-[#cbd5e1]/70 bg-white/60 hover:bg-[#f1f5f9] text-[#64748b] hover:text-[#0f172a] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="Thu gọn thanh điều khiển (nhấn H để ẩn/hiện)"
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+                Thu gọn
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

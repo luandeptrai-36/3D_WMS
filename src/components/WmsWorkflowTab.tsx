@@ -18,14 +18,14 @@ import {
   fmtDate,
   fmtVND,
   generateStandardLotCode,
+  getPalletWeight,
   locLabel,
   nextLotSequenceForDay,
   nowLocalISO,
-  numberToLetters,
   palletStatus,
   rclToSlotIndex,
   slotIndexToRCL,
-  suggestPutAwaySlot,
+  suggestPutAwaySlotWithWarning,
   todayISO,
 } from '../utils/warehouseMath';
 import {
@@ -122,7 +122,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const [unitVolume, setUnitVolume] = useState('0.04');
   const [price, setPrice] = useState('180000');
   const [dock, setDock] = useState(
-    zoneId === 'cold' ? 'Kho lạnh' : zoneId === 'material' ? 'Kho vật liệu' : 'Kho thường'
+    WAREHOUSE_ZONES[zoneId].label
   );
   const [eta] = useState(nowLocalISO());
   const [storageType, setStorageType] = useState<StorageType>(
@@ -169,7 +169,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const today = todayISO();
     const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
     setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
-    setDock(zoneId === 'cold' ? 'Kho lạnh' : zoneId === 'material' ? 'Kho vật liệu' : 'Kho thường');
+    setDock(WAREHOUSE_ZONES[zoneId].label);
     setCategory(defCat);
     setProductGroup(defCat);
     setAsnCode(generateStandardLotCode(defCat, today, seq));
@@ -347,7 +347,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const totalLpns = asn.palletCount + (asn.failedQty > 0 ? 1 : 0);
     const lpns: string[] = [];
     for (let i = 1; i <= totalLpns; i++) {
-      lpns.push(`LPN-${baseTag}-${String(i).padStart(2, '0')}`);
+      lpns.push(['LPN', baseTag, String(i).padStart(2, '0')].filter(Boolean).join('-'));
     }
     onUpdateAsn({
       ...asn,
@@ -406,7 +406,12 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const today = todayISO();
     const created: PalletRecord[] = [];
     const codePrefix = zoneId === 'material' ? 'VL' : zoneId === 'cold' ? 'KL' : 'PL';
-    const baseCode = `${codePrefix}-${asn.asnCode.slice(-4)}`;
+    const asnTail = asn.asnCode
+      .slice(-4)
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .trim();
+    const baseCode = [codePrefix, asnTail].filter(Boolean).join('-');
     const passCount = Math.max(1, asn.palletCount);
     const qtyPer = Math.floor(asn.passedQty / passCount);
     let rem = asn.passedQty % passCount;
@@ -429,10 +434,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     for (let i = 0; i < passCount; i++) {
       const subQty = qtyPer + (rem > 0 ? 1 : 0);
       if (rem > 0) rem--;
-      const lpn = asn.lpnList[i] || `LPN-${baseCode}-${i + 1}`;
+      const lpn = asn.lpnList[i] || ['LPN', baseCode, String(i + 1)].filter(Boolean).join('-');
       created.push({
         id: `p_${baseCreatedAtMs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
-        code: passCount > 1 ? `${baseCode}-${i + 1}` : baseCode,
+        code: passCount > 1 ? [baseCode, String(i + 1)].filter(Boolean).join('-') : baseCode,
         createdAtMs: baseCreatedAtMs + i,
         parentBatch: passCount > 1 ? baseCode : undefined,
         batchIndex: passCount > 1 ? `${i + 1}/${passCount}` : undefined,
@@ -477,10 +482,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     }
 
     if (asn.failedQty > 0) {
-      const qLpn = asn.lpnList[passCount] || `LPN-${baseCode}-Q`;
+      const qLpn = asn.lpnList[passCount] || ['LPN', baseCode, 'Q'].filter(Boolean).join('-');
       created.push({
         id: `p_${baseCreatedAtMs}_q_${Math.random().toString(36).slice(2, 6)}`,
-        code: `${baseCode}-Q`,
+        code: [baseCode, 'Q'].filter(Boolean).join('-'),
         createdAtMs: baseCreatedAtMs + passCount,
         skuCode: effSku,
         category: effCategory,
@@ -552,7 +557,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     slotAssignments.forEach((sIdx, pid) => {
       if (activePutAwayPallet && pid === activePutAwayPallet.id) return;
       const pal = palletById.get(pid);
-      if (pal) map.set(sIdx, pal);
+      if (!pal) return;
+      // Ignore staging pallets that haven't been assigned an explicit slot yet
+      if (pal.putAwayVerified === false && typeof pal.slotIndex !== 'number') return;
+      map.set(sIdx, pal);
     });
     return map;
   }, [pallets, slotAssignments, activePutAwayPallet]);
@@ -571,29 +579,42 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
         for (let lvl = 0; lvl < layout.levels; lvl++) {
           const slotIdx = rclToSlotIndex(row, col, lvl, layout);
           if (!occupiedPutAwaySlots.has(slotIdx)) {
-            list.push({ slotIdx, row, col, lvl, label: locLabel(row, col, lvl) });
+            list.push({ slotIdx, row, col, lvl, label: locLabel(row, col, lvl, zoneId) });
           }
         }
       }
     }
     return list;
-  }, [layout, occupiedPutAwaySlots]);
+  }, [layout, occupiedPutAwaySlots, zoneId]);
 
   const recommendedPutAwaySlot = useMemo(() => {
     if (!activePutAwayPallet) return null;
     const used = new Set<number>();
     occupiedPutAwaySlots.forEach((_, sIdx) => used.add(sIdx));
-    const opt = suggestPutAwaySlot(
+    const { slotIndex: opt, warning } = suggestPutAwaySlotWithWarning(
       layout,
       used,
       activePutAwayPallet.storageType || zoneMeta.defaultStorageType,
       zoneMeta.rule,
-      activePutAwayAbc
+      activePutAwayAbc,
+      activePutAwayPallet.expiry,
+      pallets,
+      slotAssignments,
+      getPalletWeight(activePutAwayPallet)
     );
     if (opt === null) return null;
     const { row, col, lvl } = slotIndexToRCL(opt, layout);
-    return { slotIdx: opt, label: locLabel(row, col, lvl) };
-  }, [activePutAwayPallet, activePutAwayAbc, occupiedPutAwaySlots, layout, zoneMeta]);
+    return { slotIdx: opt, label: locLabel(row, col, lvl, zoneId), warning };
+  }, [
+    activePutAwayPallet,
+    activePutAwayAbc,
+    occupiedPutAwaySlots,
+    layout,
+    zoneMeta,
+    pallets,
+    slotAssignments,
+    zoneId,
+  ]);
 
   useEffect(() => {
     setPickRow('');
@@ -615,10 +636,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       return null;
     }
     const slotIdx = rclToSlotIndex(pickRow, pickCol, pickLvl, layout);
-    const label = locLabel(pickRow, pickCol, pickLvl);
+    const label = locLabel(pickRow, pickCol, pickLvl, zoneId);
     const occupiedBy = occupiedPutAwaySlots.get(slotIdx) || null;
     return { slotIdx, label, occupiedBy };
-  }, [pickRow, pickCol, pickLvl, layout, occupiedPutAwaySlots]);
+  }, [pickRow, pickCol, pickLvl, layout, occupiedPutAwaySlots, zoneId]);
 
   const handleSelectPutAwaySlotIdx = (slotIdx: number | null) => {
     setPutAwayFeedback(null);
@@ -638,7 +659,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     if (!activePutAwayPallet) return;
     if (!chosenPutAwayTarget) {
       setPutAwayFeedback({
-        text: 'Vui lòng chọn vị trí kệ đích cụ thể (Dãy · Cột · Tầng) trước khi xác nhận!',
+        text: 'Vui lòng chọn vị trí kệ đích cụ thể (Dãy · Khoang · Tầng) trước khi xác nhận!',
         ok: false,
       });
       return;
@@ -695,7 +716,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       typeof sIdx === 'number' && layout.total > 0
         ? (() => {
             const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-            return locLabel(row, col, lvl);
+            return locLabel(row, col, lvl, zoneId);
           })()
         : 'Ngoài kệ';
 
@@ -934,9 +955,9 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   onChange={(e) => setStorageType(e.target.value as StorageType)}
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
                 >
-                  <option value="normal">Kho thường</option>
-                  <option value="fragile">Kho vật liệu</option>
-                  <option value="cold">Kho lạnh</option>
+                  <option value="normal">Khu A</option>
+                  <option value="fragile">Khu B</option>
+                  <option value="cold">Khu C</option>
                 </select>
               </div>
               <div>
@@ -1559,7 +1580,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                           <option value="">-- Chọn vị trí ô kệ trống cụ thể --</option>
                           {availablePutAwaySlots.map((slot) => (
                             <option key={slot.slotIdx} value={String(slot.slotIdx)}>
-                              {slot.label} (Dãy {numberToLetters(slot.row + 1)} · Cột {slot.col + 1} · Tầng {slot.lvl + 1})
+                              {slot.label} (Dãy {String(slot.row + 1).padStart(2, '0')} · Khoang {String(slot.col + 1).padStart(2, '0')} · Tầng {String(slot.lvl + 1).padStart(2, '0')})
                               {recommendedPutAwaySlot?.slotIdx === slot.slotIdx ? ' — Gợi ý tối ưu' : ''}
                             </option>
                           ))}
@@ -1575,6 +1596,12 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                         )}
                       </div>
 
+                      {recommendedPutAwaySlot?.warning && (
+                        <div className="text-[11px] font-medium text-[#b45309] bg-[#fffbeb] border border-[#fde68a] px-3 py-1.5">
+                          Cảnh báo: {recommendedPutAwaySlot.warning}
+                        </div>
+                      )}
+
                       <div className="grid grid-cols-3 gap-2">
                         <div>
                           <label className="block text-[10px] text-[#64748b] mb-1">Dãy kệ</label>
@@ -1589,14 +1616,14 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                             <option value="">-- Dãy --</option>
                             {Array.from({ length: layout.numRows }, (_, r) => (
                               <option key={r} value={String(r)}>
-                                Dãy {numberToLetters(r + 1)}
+                                Dãy {String(r + 1).padStart(2, '0')}
                               </option>
                             ))}
                           </select>
                         </div>
 
                         <div>
-                          <label className="block text-[10px] text-[#64748b] mb-1">Cột</label>
+                          <label className="block text-[10px] text-[#64748b] mb-1">Khoang</label>
                           <select
                             value={pickCol === '' ? '' : String(pickCol)}
                             onChange={(e) => {
@@ -1605,10 +1632,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                             }}
                             className="w-full bg-white border border-[#cbd5e1] px-2 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                           >
-                            <option value="">-- Cột --</option>
+                            <option value="">-- Khoang --</option>
                             {Array.from({ length: layout.perRow }, (_, c) => (
                               <option key={c} value={String(c)}>
-                                Cột {c + 1}
+                                Khoang {String(c + 1).padStart(2, '0')}
                               </option>
                             ))}
                           </select>
@@ -1627,7 +1654,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                             <option value="">-- Tầng --</option>
                             {Array.from({ length: layout.levels }, (_, l) => (
                               <option key={l} value={String(l)}>
-                                Tầng T{l + 1}
+                                Tầng {String(l + 1).padStart(2, '0')}
                               </option>
                             ))}
                           </select>
@@ -1658,7 +1685,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                       </>
                     ) : (
                       <span className="text-xs text-[#64748b] italic">
-                        Chưa chọn vị trí — hãy chọn ô kệ trống hoặc Dãy · Cột · Tầng ở trên.
+                        Chưa chọn vị trí — hãy chọn ô kệ trống hoặc Dãy · Khoang · Tầng ở trên.
                       </span>
                     )}
                   </div>
@@ -1943,7 +1970,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                     !st.out && typeof sIdx === 'number' && layout.total > 0
                       ? (() => {
                           const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-                          return locLabel(row, col, lvl);
+                          return locLabel(row, col, lvl, zoneId);
                         })()
                       : st.out
                       ? 'Đã xuất bến'
@@ -2062,17 +2089,18 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
               <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 space-y-1">
                 <div className="font-semibold text-[#0f766e]">2. Nguyên tắc 3 kho chuyên biệt</div>
                 <p className="text-[#475569]">
-                  <b className="text-[#0f172a]">Kho thường (FIFO):</b> từ cửa vào trong, tầng dưới trước.{' '}
-                  <b className="text-[#0f172a]">Kho vật liệu (LIFO):</b> hàng mới xếp trên/trước.{' '}
-                  <b className="text-[#0f172a]">Kho lạnh (FEFO):</b> HSD ngắn đặt phía trước.
+                  <b className="text-[#0f172a]">Khu A (FIFO):</b> từ cửa vào trong (khoang 01 → cuối), tầng theo ABC. Nhập trước xuất trước.{' '}
+                  <b className="text-[#0f172a]">Khu B (LIFO):</b> từ cửa vào trong (khoang 01 → cuối), xếp theo trọng lượng: nặng dưới, nhẹ trên. Nhập sau xuất trước.{' '}
+                  <b className="text-[#0f172a]">Khu C (FEFO):</b> HSD ngắn đặt gần cửa (khoang nhỏ), HSD xa đặt sâu hơn, tầng theo ABC.
                 </p>
               </div>
               <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 space-y-1">
                 <div className="font-semibold text-[#0f766e]">3. Phân nhóm ABC (Quy luật 80/20)</div>
                 <p className="text-[#475569]">
-                  <b className="text-[#0f766e]">Nhóm A</b> (10–20% SP, 70–80% giá trị): đặt gần cửa.{' '}
-                  <b className="text-[#0284c7]">Nhóm B</b> (30% SP, 15–25% giá trị): vùng giữa.{' '}
-                  <b className="text-[#0f172a]">Nhóm C</b> (50–60% SP, 5–10% giá trị): vùng xa/tầng cao.
+                  <b className="text-[#0f766e]">Nhóm A</b> (10–20% SP, 70–80% giá trị): tầng giữa.{' '}
+                  <b className="text-[#0284c7]">Nhóm B</b> (30% SP, 15–25% giá trị): tầng dưới.{' '}
+                  <b className="text-[#0f172a]">Nhóm C</b> (50–60% SP, 5–10% giá trị): tầng trên.{' '}
+                  <span className="text-[#64748b]">(Khu B không dùng ABC để chọn tầng.)</span>
                 </p>
               </div>
             </div>

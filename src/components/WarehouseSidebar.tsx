@@ -12,9 +12,9 @@ import {
   computeAbcClassification,
   fmtDate,
   fmtVND,
+  getZoneCodeLetter,
   lettersToNumber,
   locLabel,
-  numberToLetters,
   palletStatus,
   rclToSlotIndex,
   slotIndexToRCL,
@@ -66,9 +66,37 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
     onUpdateParams({ ...params, orientation });
   };
 
+  const zoneLetter = getZoneCodeLetter(zoneId);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+
   const parseLocationCode = (raw: string): number | null => {
-    const m = raw.trim().match(/^([A-Za-z]+)\s*-?\s*(\d+)(?:\s*-?\s*[Tt]\s*(\d+))?$/);
-    if (!m || layout.total <= 0) return null;
+    const cleaned = raw.trim();
+    if (!cleaned || layout.total <= 0) return null;
+
+    // New format: [Khu]-[Dãy]-[Khoang]-[Tầng], e.g. A-03-05-02
+    const newMatch = cleaned.match(/^([A-Za-z])\s*-\s*(\d{1,2})\s*-\s*(\d{1,2})\s*-\s*(\d{1,2})$/);
+    if (newMatch) {
+      const letter = newMatch[1].toUpperCase();
+      if (letter !== 'A' && letter !== 'B' && letter !== 'C') return null;
+      const rowIdx = parseInt(newMatch[2], 10) - 1;
+      const colIdx = parseInt(newMatch[3], 10) - 1;
+      const lvlIdx = parseInt(newMatch[4], 10) - 1;
+      if (
+        rowIdx < 0 ||
+        rowIdx >= layout.numRows ||
+        colIdx < 0 ||
+        colIdx >= layout.perRow ||
+        lvlIdx < 0 ||
+        lvlIdx >= layout.levels
+      ) {
+        return null;
+      }
+      return rclToSlotIndex(rowIdx, colIdx, lvlIdx, layout);
+    }
+
+    // Legacy format fallback: e.g. A1-T1
+    const m = cleaned.match(/^([A-Za-z]+)\s*-?\s*(\d+)(?:\s*-?\s*[Tt]\s*(\d+))?$/);
+    if (!m) return null;
     const rowIdx = lettersToNumber(m[1]) - 1;
     const colIdx = parseInt(m[2], 10) - 1;
     const lvlIdx = m[3] !== undefined ? parseInt(m[3], 10) - 1 : 0;
@@ -129,7 +157,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
         return;
       }
       const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-      const lbl = locLabel(row, col, lvl);
+      const lbl = locLabel(row, col, lvl, zoneId);
       onHighlightSlot(sIdx, `${matched.code} · ${lbl}`, matched.id);
       setSearchMsg({ text: `Pallet ${matched.code} tại ${lbl}`, kind: 'ok' });
       setFoundPallet({ pallet: matched, locStr: lbl, slotIdx: sIdx });
@@ -139,7 +167,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
     const locIdx = parseLocationCode(raw);
     if (locIdx !== null) {
       const { row, col, lvl } = slotIndexToRCL(locIdx, layout);
-      const lbl = locLabel(row, col, lvl);
+      const lbl = locLabel(row, col, lvl, zoneId);
       const occupant = pallets.find(
         (p) => !palletStatus(p).out && slotAssignments.get(p.id) === locIdx
       );
@@ -170,7 +198,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
     const dstIdx = parseLocationCode(moveTargetInput);
     if (dstIdx === null) {
       setMoveError(
-        `Mã vị trí không hợp lệ (VD: A1-T1, dãy A–${numberToLetters(layout.numRows)}, cột 1–${layout.perRow}, tầng 1–${layout.levels}).`
+        `Mã vị trí không hợp lệ (VD: ${zoneLetter}-01-01-01, dãy 01–${pad2(layout.numRows)}, khoang 01–${pad2(layout.perRow)}, tầng 01–${pad2(layout.levels)}).`
       );
       return;
     }
@@ -181,7 +209,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
     setMoveError(null);
     onRelocateByLocation(foundPallet.pallet.id, dstIdx);
     const { row, col, lvl } = slotIndexToRCL(dstIdx, layout);
-    const nextLbl = locLabel(row, col, lvl);
+    const nextLbl = locLabel(row, col, lvl, zoneId);
     setFoundPallet({ ...foundPallet, locStr: nextLbl, slotIdx: dstIdx });
     setSearchMsg({ text: `Đang chuyển ${foundPallet.pallet.code} tới ${nextLbl}`, kind: 'ok' });
     setMoveTargetInput('');
@@ -189,7 +217,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
 
   const rangeHint =
     layout.numRows > 0 && layout.perRow > 0 && layout.levels > 0
-      ? `Phạm vi: Dãy A–${numberToLetters(layout.numRows)} · Cột 1–${layout.perRow} · Tầng 1–${layout.levels}`
+      ? `Phạm vi: Khu ${zoneLetter} · Dãy 01–${pad2(layout.numRows)} · Khoang 01–${pad2(layout.perRow)} · Tầng 01–${pad2(layout.levels)}`
       : 'Kích thước chưa đủ để xếp kệ.';
 
   return (
@@ -215,7 +243,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
         </div>
         <div className="grid grid-cols-3 border border-[#dbe3ec] rounded-lg bg-[#f8fafc] divide-x divide-[#dbe3ec] text-xs font-mono-tabular overflow-hidden">
           <div className="p-2.5">
-            <div className="text-[10px] text-[#0f766e] font-semibold">Nhóm A · Cửa</div>
+            <div className="text-[10px] text-[#0f766e] font-semibold">Nhóm A · Tầng giữa</div>
             <div className="text-sm font-bold text-[#0f172a] mt-0.5">
               {abcResult.summary.A.count}
             </div>
@@ -224,7 +252,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             </div>
           </div>
           <div className="p-2.5">
-            <div className="text-[10px] text-[#0284c7] font-semibold">Nhóm B · Giữa</div>
+            <div className="text-[10px] text-[#0284c7] font-semibold">Nhóm B · Tầng dưới</div>
             <div className="text-sm font-bold text-[#0f172a] mt-0.5">
               {abcResult.summary.B.count}
             </div>
@@ -233,7 +261,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             </div>
           </div>
           <div className="p-2.5">
-            <div className="text-[10px] text-[#475569] font-semibold">Nhóm C · Sau/Cao</div>
+            <div className="text-[10px] text-[#475569] font-semibold">Nhóm C · Tầng trên</div>
             <div className="text-sm font-bold text-[#0f172a] mt-0.5">
               {abcResult.summary.C.count}
             </div>
@@ -242,13 +270,18 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             </div>
           </div>
         </div>
+        {zoneMeta.rule === 'LIFO' && (
+          <p className="text-[11px] text-[#64748b] leading-relaxed">
+            Khu B (LIFO) xếp theo trọng lượng: nặng dưới, nhẹ trên (không dùng ABC chọn tầng).
+          </p>
+        )}
         <button
           type="button"
           onClick={onAutoArrangeAbc}
           className="w-full bg-[#f0fdfa] hover:bg-[#ccfbf1] border border-[#99f6e4] text-[#0f766e] rounded-lg py-2 px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
         >
           <Layers className="w-3.5 h-3.5" />
-          Sắp xếp kệ 3D ({zoneMeta.rule} + ABC)
+          Sắp xếp kệ 3D ({zoneMeta.rule})
         </button>
       </section>
 
@@ -263,7 +296,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'Enter') handleSearch();
             }}
-            placeholder="PL-0001, LOT-..., LPN-... hoặc A1-T1"
+            placeholder={`PL-0001, LOT-..., LPN-... hoặc ${zoneLetter}-01-01-01`}
             className="flex-1 min-w-0 bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:bg-white focus:outline-none rounded-lg px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
           />
           <button
@@ -421,7 +454,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') handleMoveToLocation();
                     }}
-                    placeholder="VD: B2-T1"
+                    placeholder={`VD: ${zoneLetter}-02-01-01`}
                     className="flex-1 min-w-0 bg-white border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none rounded-lg px-2 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                   />
                   <button

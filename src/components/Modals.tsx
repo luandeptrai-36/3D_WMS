@@ -1,5 +1,5 @@
 import React from 'react';
-import { PalletRecord, WarehouseLayout } from '../types/warehouse';
+import { PalletRecord, WarehouseLayout, WarehouseZoneId } from '../types/warehouse';
 import { fmtDate, fmtVND, locLabel, palletStatus, slotIndexToRCL } from '../utils/warehouseMath';
 import { Download, MapPin, X } from 'lucide-react';
 import { getCategoryLabel } from '../utils/gs1Barcode';
@@ -37,6 +37,7 @@ export const ImageLightboxModal: React.FC<ImageLightboxProps> = ({ src, onClose 
 };
 
 interface PalletDetailModalProps {
+  zoneId?: WarehouseZoneId;
   pallet: PalletRecord | null;
   layout: WarehouseLayout;
   slotAssignments: Map<string, number>;
@@ -46,6 +47,7 @@ interface PalletDetailModalProps {
 }
 
 export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
+  zoneId,
   pallet,
   layout,
   slotAssignments,
@@ -63,7 +65,7 @@ export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
     !st.out && typeof sIdx === 'number' && layout.total > 0
       ? (() => {
           const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-          return locLabel(row, col, lvl);
+          return locLabel(row, col, lvl, zoneId);
         })()
       : st.out
       ? 'Đã xuất kho'

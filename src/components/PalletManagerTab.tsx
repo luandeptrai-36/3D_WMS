@@ -333,7 +333,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       expiryDate: expiry,
       itemName: trimmedName,
     }).hri;
-    const baseLpn = lpnCode.trim() || `LPN-${baseCode}`;
+    const baseLpn =
+      lpnCode.trim() || ['LPN', baseCode.replace(/-+/g, '-').replace(/^-|-$/g, '')].filter(Boolean).join('-');
     const totalQty = parseFloat(qty) || 0;
     const count = Math.max(1, parseInt(palletCount, 10) || 1);
     const parsedPrice = parseFloat(price) || 0;
@@ -395,7 +396,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       const qtyPerPallet = Math.floor(totalQty / count);
       let remainder = totalQty % count;
       for (let i = 1; i <= count; i++) {
-        const subCode = `${baseCode}-${i}`;
+        const subCode = [baseCode.replace(/-+/g, '-').replace(/^-|-$/g, ''), String(i)]
+          .filter(Boolean)
+          .join('-');
         if (pallets.some((x) => x.code === subCode)) {
           setFormMsg({ text: `Mã ${subCode} đã tồn tại trong kho.`, kind: 'err' });
           return;
@@ -409,7 +412,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           skuCode: effSku,
           category,
           gs1Barcode: effGs1,
-          lpnCode: `${baseLpn}-${i}`,
+          lpnCode: [baseLpn.replace(/-+/g, '-').replace(/^-|-$/g, ''), String(i)]
+            .filter(Boolean)
+            .join('-'),
           productGroup: effGroup,
           abcClass: abcClass || undefined,
           lotNumber: effectiveLot,
@@ -830,9 +835,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
               className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             >
               <option value="">Tự động (Quy luật 80/20)</option>
-              <option value="A">Nhóm A (70-80% giá trị · Gần cửa)</option>
-              <option value="B">Nhóm B (15-25% giá trị · Vùng giữa)</option>
-              <option value="C">Nhóm C (5-10% giá trị · Xa/Tầng cao)</option>
+              <option value="A">Nhóm A (70-80% giá trị · Tầng giữa)</option>
+              <option value="B">Nhóm B (15-25% giá trị · Tầng dưới)</option>
+              <option value="C">Nhóm C (5-10% giá trị · Tầng trên)</option>
             </select>
           </div>
 
@@ -1163,7 +1168,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                   !st.out && typeof sIdx === 'number' && layout.total > 0
                     ? (() => {
                         const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-                        return locLabel(row, col, lvl);
+                        return locLabel(row, col, lvl, zoneId);
                       })()
                     : '—';
                 const pAbc = abcResult.classMap.get(p.id) || p.abcClass;

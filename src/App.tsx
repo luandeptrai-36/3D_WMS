@@ -15,6 +15,7 @@ import {
   DEFAULT_PARAMS,
   WAREHOUSE_ZONES,
   arrangeWarehouseSlots,
+  assignBatchPutAwaySlots,
   computeAbcClassification,
   computeLayout,
   createInitialAsnsForZone,
@@ -25,12 +26,13 @@ import {
   generateStandardLotCode,
   locLabel,
   nextLotSequenceForDay,
+  normalizeLegacyLocLabel,
   nowLocalISO,
   palletStatus,
   resolveSlotAssignments,
   slotIndexToRCL,
   suggestFefoFifoAllocation,
-  suggestPutAwaySlot,
+  suggestPutAwaySlotWithWarning,
   todayISO,
 } from './utils/warehouseMath';
 import { WarehouseSidebar } from './components/WarehouseSidebar';
@@ -83,14 +85,25 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
     };
   }
   const normalizedPallets = store.pallets.map((p, idx) => {
+    const normalizedHistory = Array.isArray(p.movementHistory)
+      ? p.movementHistory.map((mv) => ({
+          ...mv,
+          fromLoc: normalizeLegacyLocLabel(mv.fromLoc, zoneId),
+          toLoc: normalizeLegacyLocLabel(mv.toLoc, zoneId),
+        }))
+      : p.movementHistory;
     if (typeof p.createdAtMs === 'number' && Number.isFinite(p.createdAtMs)) {
-      return p;
+      return {
+        ...p,
+        movementHistory: normalizedHistory,
+      };
     }
     const baseMs = p.dateIn ? Date.parse(`${p.dateIn}T08:00:00`) : Date.now();
     const codeMatch = p.code.match(/(\d+)/);
     const seq = codeMatch ? parseInt(codeMatch[1], 10) : idx + 1;
     return {
       ...p,
+      movementHistory: normalizedHistory,
       createdAtMs: (Number.isFinite(baseMs) ? baseMs : Date.now()) + seq * 1000 + idx,
     };
   });
@@ -101,10 +114,17 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
           : a
       )
     : createInitialAsnsForZone(zoneId);
+  const normalizedCycleCounts = Array.isArray(store.cycleCounts)
+    ? store.cycleCounts.map((cc) => ({
+        ...cc,
+        locationCode: normalizeLegacyLocLabel(cc.locationCode, zoneId),
+      }))
+    : createInitialCycleCountsForZone(zoneId);
   return {
     ...store,
     pallets: normalizedPallets,
     asns: normalizedAsns,
+    cycleCounts: normalizedCycleCounts,
   };
 }
 
@@ -146,6 +166,7 @@ export default function App() {
   const [detailPalletId, setDetailPalletId] = useState<string | null>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [arrangeNotice, setArrangeNotice] = useState<string | null>(null);
+  const [arrangeNoticeIsWarning, setArrangeNoticeIsWarning] = useState(false);
 
   useEffect(() => {
     try {
@@ -244,8 +265,11 @@ export default function App() {
     setPallets((prev) => arrangeWarehouseSlots(prev, layout, zoneId));
     setHighlightedSlot(null);
     setHighlightedLabel(null);
+    setArrangeNoticeIsWarning(false);
     setArrangeNotice(
-      `Đã sắp xếp lại toàn bộ vị trí 3D tại ${zoneMeta.label} theo nguyên tắc ${zoneMeta.rule} + ABC (80/20).`
+      zoneMeta.rule === 'LIFO'
+        ? `Đã sắp xếp lại toàn bộ vị trí 3D tại ${zoneMeta.label} theo nguyên tắc LIFO (nặng dưới, nhẹ trên).`
+        : `Đã sắp xếp lại toàn bộ vị trí 3D tại ${zoneMeta.label} theo nguyên tắc ${zoneMeta.rule} + tầng ABC.`
     );
     window.setTimeout(() => setArrangeNotice(null), 4500);
   }, [layout, zoneId, zoneMeta.label, zoneMeta.rule, setPallets]);
@@ -265,7 +289,7 @@ export default function App() {
       const slotToLabel = (slotIdx: number | null) => {
         if (slotIdx === null || layout.total <= 0) return 'Bãi xe nhập / xuất';
         const { row, col, lvl } = slotIndexToRCL(slotIdx, layout);
-        return locLabel(row, col, lvl);
+        return locLabel(row, col, lvl, zoneId);
       };
 
       setPallets((prev) => {
@@ -328,12 +352,12 @@ export default function App() {
 
       if (cmd.toSlot !== null && layout.total > 0) {
         const { row, col, lvl } = slotIndexToRCL(cmd.toSlot, layout);
-        const lbl = locLabel(row, col, lvl);
+        const lbl = locLabel(row, col, lvl, zoneId);
         setHighlightedSlot(cmd.toSlot);
         setHighlightedLabel(`${cmd.palletCode} · ${lbl}`);
       }
     },
-    [layout, setPallets]
+    [layout, zoneId, setPallets]
   );
 
   const handleInstantRelocate = useCallback(
@@ -354,14 +378,14 @@ export default function App() {
           layout.total > 0
             ? (() => {
                 const { row, col, lvl } = slotIndexToRCL(toSlot, layout);
-                return locLabel(row, col, lvl);
+                return locLabel(row, col, lvl, zoneId);
               })()
             : `Slot ${toSlot}`;
         const fromLbl =
           typeof fromSlot === 'number' && layout.total > 0
             ? (() => {
                 const { row, col, lvl } = slotIndexToRCL(fromSlot, layout);
-                return locLabel(row, col, lvl);
+                return locLabel(row, col, lvl, zoneId);
               })()
             : 'Kệ cũ';
 
@@ -391,12 +415,12 @@ export default function App() {
       if (layout.total > 0) {
         const pal = pallets.find((p) => p.id === palletId);
         const { row, col, lvl } = slotIndexToRCL(toSlot, layout);
-        const lbl = locLabel(row, col, lvl);
+        const lbl = locLabel(row, col, lvl, zoneId);
         setHighlightedSlot(toSlot);
         setHighlightedLabel(pal ? `${pal.code} · ${lbl}` : lbl);
       }
     },
-    [layout, pallets, setPallets]
+    [layout, pallets, zoneId, setPallets]
   );
 
   const handleRelocateByLocation = useCallback(
@@ -424,14 +448,16 @@ export default function App() {
         const { row, col, lvl } = slotIndexToRCL(slotIndex, layout);
         setHighlightedSlot(slotIndex);
         setHighlightedLabel(
-          pal ? `${pal.code} · ${locLabel(row, col, lvl)}` : locLabel(row, col, lvl)
+          pal
+            ? `${pal.code} · ${locLabel(row, col, lvl, zoneId)}`
+            : locLabel(row, col, lvl, zoneId)
         );
       } else if (!palletId) {
         setHighlightedSlot(null);
         setHighlightedLabel(null);
       }
     },
-    [layout, pallets]
+    [layout, pallets, zoneId]
   );
 
   const handleQuickInbound3D = useCallback(() => {
@@ -586,27 +612,10 @@ export default function App() {
       (pallets.length + moveQueue.filter((m) => m.kind === 'inbound').length) % templates.length;
     const tpl = templates[tplIdx];
 
-    const targetSlot = suggestPutAwaySlot(
-      layout,
-      used,
-      tpl.storageType,
-      zoneMeta.rule,
-      tpl.abcClass
-    );
-    if (targetSlot === null) {
-      setArrangeNotice('Kho đã đầy công suất, hãy xuất bớt pallet trước khi nhập thêm.');
-      window.setTimeout(() => setArrangeNotice(null), 4000);
-      return;
-    }
-
     const today = todayISO();
     const expDateObj = new Date(today + 'T00:00:00');
     expDateObj.setMonth(expDateObj.getMonth() + tpl.expiryMonths);
     const expiryIso = expDateObj.toISOString().slice(0, 10);
-
-    const effGroup = deriveProductGroup(tpl.name);
-    const seq = nextLotSequenceForDay(pallets, effGroup, today);
-    const lotNumber = generateStandardLotCode(effGroup, today, seq);
 
     const codePrefix = zoneId === 'material' ? 'VL' : zoneId === 'cold' ? 'KL' : 'PL';
     let maxNum = 0;
@@ -625,9 +634,12 @@ export default function App() {
     const code = `${codePrefix}-${nextNumStr}`;
     const lpnCode = `LPN-${codePrefix}-${nextNumStr}`;
     const createdAtMs = Math.max(Date.now(), maxCreatedAtMs + 1);
-
-    const newPal: PalletRecord = {
-      id: `pal_${createdAtMs}_${Math.random().toString(36).slice(2, 6)}`,
+    const effGroup = deriveProductGroup(tpl.name);
+    const seq = nextLotSequenceForDay(pallets, effGroup, today);
+    const lotNumber = generateStandardLotCode(effGroup, today, seq);
+    const draftId = `pal_${createdAtMs}_${Math.random().toString(36).slice(2, 6)}`;
+    const draftPal: PalletRecord = {
+      id: draftId,
       code,
       createdAtMs,
       productGroup: effGroup,
@@ -643,7 +655,7 @@ export default function App() {
       price: tpl.price,
       unitWeight: tpl.unitWeight,
       expiry: expiryIso,
-      note: `Nhập tự động 3D theo nguyên tắc ${zoneMeta.rule} + ABC (Nhóm ${tpl.abcClass})`,
+      note: '',
       receiverName: 'Thủ kho 3D',
       delivererName: 'Tài xế xe tải',
       truckPlate: '51C-688.39',
@@ -651,8 +663,37 @@ export default function App() {
       qcStatus: 'available',
       storageType: tpl.storageType,
       putAwayVerified: true,
-      slotIndex: targetSlot,
       movementHistory: [],
+    };
+    const previewAbc = computeAbcClassification([...pallets, draftPal]);
+    const effAbc = tpl.abcClass || previewAbc.classMap.get(draftId) || 'B';
+
+    const { slotIndex: targetSlot, warning: putAwayWarning } = suggestPutAwaySlotWithWarning(
+      layout,
+      used,
+      tpl.storageType,
+      zoneMeta.rule,
+      effAbc,
+      expiryIso,
+      pallets,
+      slotAssignments,
+      tpl.qty * tpl.unitWeight
+    );
+    if (targetSlot === null) {
+      setArrangeNoticeIsWarning(true);
+      setArrangeNotice('Kho đã đầy công suất, hãy xuất bớt pallet trước khi nhập thêm.');
+      window.setTimeout(() => setArrangeNotice(null), 4000);
+      return;
+    }
+
+    const newPal: PalletRecord = {
+      ...draftPal,
+      abcClass: effAbc,
+      note:
+        zoneMeta.rule === 'LIFO'
+          ? 'Nhập tự động 3D theo nguyên tắc LIFO (nặng dưới, nhẹ trên)'
+          : `Nhập tự động 3D theo nguyên tắc ${zoneMeta.rule} (tầng nhóm ${effAbc})`,
+      slotIndex: targetSlot,
     };
 
     setPallets((prev) => [...prev, newPal]);
@@ -666,13 +707,16 @@ export default function App() {
     });
     setSelectedPalletId(newPal.id);
     const { row, col, lvl } = slotIndexToRCL(targetSlot, layout);
-    const locStr = locLabel(row, col, lvl);
+    const locStr = locLabel(row, col, lvl, zoneId);
     setHighlightedSlot(targetSlot);
     setHighlightedLabel(`${newPal.code} · ${locStr}`);
+    setArrangeNoticeIsWarning(!!putAwayWarning);
     setArrangeNotice(
-      `Nhập hàng ${newPal.code} (${newPal.name}) theo ${zoneMeta.rule} + ABC → ${locStr}.`
+      putAwayWarning
+        ? `Nhập hàng ${newPal.code} → ${locStr}. Cảnh báo: ${putAwayWarning}`
+        : `Nhập hàng ${newPal.code} (${newPal.name}) theo ${zoneMeta.rule} → ${locStr}.`
     );
-    window.setTimeout(() => setArrangeNotice(null), 4000);
+    window.setTimeout(() => setArrangeNotice(null), putAwayWarning ? 6500 : 4000);
   }, [slotAssignments, moveQueue, zoneId, pallets, layout, zoneMeta.rule, setPallets, enqueueMove]);
 
   const handleQuickOutbound3D = useCallback(() => {
@@ -709,7 +753,7 @@ export default function App() {
     setSelectedPalletId(target.id);
     if (layout.total > 0) {
       const { row, col, lvl } = slotIndexToRCL(fromSlot, layout);
-      const locStr = locLabel(row, col, lvl);
+      const locStr = locLabel(row, col, lvl, zoneId);
       setHighlightedSlot(fromSlot);
       setHighlightedLabel(`${target.code} · ${locStr}`);
     }
@@ -728,7 +772,7 @@ export default function App() {
       fromSlot,
       toSlot: null,
     });
-  }, [moveQueue, pallets, zoneMeta.rule, slotAssignments, layout, enqueueMove]);
+  }, [moveQueue, pallets, zoneId, zoneMeta.rule, slotAssignments, layout, enqueueMove]);
 
   const handleClearRacks3D = useCallback(() => {
     const inStockCountBefore = pallets.filter((p) => !palletStatus(p).out).length;
@@ -752,65 +796,36 @@ export default function App() {
   }, [pallets, moveQueue.length, zoneMeta.label, setPallets]);
 
   const handleAddPallets = (newPallets: PalletRecord[], animateInbound: boolean) => {
-    const used = new Set(slotAssignments.values());
-    const assignedNew: PalletRecord[] = [];
-    const inboundCommands: Omit<PalletMoveCommand, 'id'>[] = [];
-    let maxCreatedAtMs = pallets.reduce(
-      (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
-      0
+    const { pallets: assignedNew, warning: batchWarning } = assignBatchPutAwaySlots(
+      pallets,
+      newPallets,
+      layout,
+      zoneId,
+      slotAssignments
     );
 
-    newPallets.forEach((np, idx) => {
-      const createdAtMs =
-        typeof np.createdAtMs === 'number'
-          ? np.createdAtMs
-          : Math.max(Date.now(), maxCreatedAtMs + 1) + idx;
-      if (createdAtMs > maxCreatedAtMs) maxCreatedAtMs = createdAtMs;
+    if (batchWarning) {
+      setArrangeNoticeIsWarning(true);
+      setArrangeNotice(batchWarning);
+      window.setTimeout(() => setArrangeNotice(null), 6500);
+    }
 
-      if (palletStatus(np).out) {
-        assignedNew.push({ ...np, createdAtMs });
-        return;
-      }
-
-      let targetSlot =
-        typeof np.slotIndex === 'number' &&
-        np.slotIndex >= 0 &&
-        np.slotIndex < layout.total &&
-        !used.has(np.slotIndex)
-          ? np.slotIndex
-          : suggestPutAwaySlot(
-              layout,
-              used,
-              np.storageType || zoneMeta.defaultStorageType,
-              zoneMeta.rule,
-              np.abcClass || 'B'
-            );
-
-      if (targetSlot === null) {
-        let cursor = 0;
-        while (used.has(cursor) && cursor < layout.total) cursor++;
-        targetSlot = cursor < layout.total ? cursor : null;
-      }
-
-      if (targetSlot !== null) {
-        used.add(targetSlot);
-        if (animateInbound) {
+    const inboundCommands: Omit<PalletMoveCommand, 'id'>[] = [];
+    if (animateInbound) {
+      assignedNew.forEach((np) => {
+        if (palletStatus(np).out) return;
+        if (typeof np.slotIndex === 'number') {
           inboundCommands.push({
             kind: 'inbound',
             palletId: np.id,
             palletCode: np.code,
             palletName: np.name,
             fromSlot: null,
-            toSlot: targetSlot,
+            toSlot: np.slotIndex,
           });
         }
-      }
-      assignedNew.push({
-        ...np,
-        createdAtMs,
-        slotIndex: targetSlot ?? undefined,
       });
-    });
+    }
 
     setPallets((prev) => [...prev, ...assignedNew]);
     if (animateInbound && inboundCommands.length > 0) {
@@ -899,8 +914,20 @@ export default function App() {
   };
 
   const handleFinalizeAsnToPallets = (updatedAsn: AsnRecord, createdPallets: PalletRecord[]) => {
+    const { pallets: assignedPallets, warning: batchWarning } = assignBatchPutAwaySlots(
+      pallets,
+      createdPallets,
+      layout,
+      zoneId,
+      slotAssignments
+    );
+    if (batchWarning) {
+      setArrangeNoticeIsWarning(true);
+      setArrangeNotice(batchWarning);
+      window.setTimeout(() => setArrangeNotice(null), 6500);
+    }
     setAsns((prev) => prev.map((a) => (a.id === updatedAsn.id ? updatedAsn : a)));
-    setPallets((prev) => [...prev, ...createdPallets]);
+    setPallets((prev) => [...prev, ...assignedPallets]);
   };
 
   const handleConfirmPutAway3D = (palletId: string, targetSlot: number, actor: string) => {
@@ -911,7 +938,7 @@ export default function App() {
       layout.total > 0
         ? (() => {
             const { row, col, lvl } = slotIndexToRCL(targetSlot, layout);
-            return locLabel(row, col, lvl);
+            return locLabel(row, col, lvl, zoneId);
           })()
         : `Slot ${targetSlot}`;
 
@@ -931,7 +958,10 @@ export default function App() {
                   fromLoc: 'Bãi xe nhập / xuất',
                   toLoc: targetLabel,
                   actor,
-                  note: `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} + ABC)`,
+                  note:
+                    zoneMeta.rule === 'LIFO'
+                      ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (LIFO · nặng dưới nhẹ trên)`
+                      : `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} · tầng ABC)`,
                 },
               ],
             }
@@ -1013,7 +1043,7 @@ export default function App() {
       const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
       setSelectedPalletId(palletId);
       setHighlightedSlot(sIdx);
-      setHighlightedLabel(`${pal.code} · ${locLabel(row, col, lvl)}`);
+      setHighlightedLabel(`${pal.code} · ${locLabel(row, col, lvl, zoneId)}`);
       setFocusSlotRequest({ slotIndex: sIdx, nonce: Date.now() });
     }
   };
@@ -1112,7 +1142,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* 3 Primary Warehouse Zone Tabs: Kho thường (FIFO) · Kho vật liệu (LIFO) · Kho lạnh (FEFO) */}
+      {/* 3 Primary Warehouse Zone Tabs: Khu A (FIFO) · Khu B (LIFO) · Khu C (FEFO) */}
       <div className="bg-[#f8fafc] border-b border-[#dbe3ec] px-6 py-2 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1.5 overflow-x-auto bg-[#e2e8f0]/70 p-1 rounded-lg">
           {ZONE_ORDER.map((zId) => {
@@ -1158,13 +1188,19 @@ export default function App() {
             className="bg-white hover:bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#0f766e] text-[#0f172a] px-3 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
           >
             <Layers className="w-3.5 h-3.5 text-[#0f766e]" />
-            Sắp xếp {zoneMeta.rule} + ABC
+            Sắp xếp {zoneMeta.rule}
           </button>
         </div>
       </div>
 
       {arrangeNotice && (
-        <div className="bg-[#ecfdf5] border-b border-[#a7f3d0] px-6 py-2 text-xs font-medium text-[#065f46]">
+        <div
+          className={`border-b px-6 py-2 text-xs font-medium ${
+            arrangeNoticeIsWarning
+              ? 'bg-[#fffbeb] border-[#fde68a] text-[#b45309]'
+              : 'bg-[#ecfdf5] border-[#a7f3d0] text-[#065f46]'
+          }`}
+        >
           {arrangeNotice}
         </div>
       )}
@@ -1361,6 +1397,7 @@ export default function App() {
       {/* Modals */}
       <ImageLightboxModal src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
       <PalletDetailModal
+        zoneId={zoneId}
         pallet={detailPallet}
         layout={layout}
         slotAssignments={slotAssignments}
