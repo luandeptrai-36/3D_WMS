@@ -90,6 +90,9 @@ export interface PalletRecord {
   slotIndex?: number;
 
   // WMS SOP-WMS-01 & ABC Lot / LPN fields
+  skuCode?: string;
+  category?: string;
+  gs1Barcode?: string;
   productGroup?: string;
   abcClass?: AbcClass;
   lpnCode?: string;
@@ -101,6 +104,7 @@ export interface PalletRecord {
   storageType?: StorageType;
   asnCode?: string;
   putAwayVerified?: boolean;
+  createdAtMs?: number;
   movementHistory?: MovementLogEntry[];
 }
 
@@ -115,6 +119,9 @@ export interface AsnRecord {
   id: string;
   asnCode: string;
   poCode: string;
+  skuCode?: string;
+  category?: string;
+  gs1Barcode?: string;
   supplier: string;
   productGroup?: string;
   itemName: string;

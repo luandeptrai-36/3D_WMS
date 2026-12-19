@@ -18,8 +18,6 @@ import {
   getAisleOffsetForRow,
   getDockWorldPos,
   getPalletCargoColorHex,
-  getQuarantineZonePos,
-  getStagingZonePos,
   locLabel,
   palletStatus,
   palletWorldPos,
@@ -27,7 +25,9 @@ import {
   slotIndexToRCL,
 } from '../utils/warehouseMath';
 import {
+  CargoTruckRig,
   ForkliftRig,
+  createCargoTruckModel,
   createCompositePalletMesh,
   createConcreteFloorTexture,
   createCargoTexture,
@@ -43,9 +43,12 @@ import {
   Hand,
   Layers,
   Move,
+  PackageMinus,
+  PackagePlus,
   Pause,
   Play,
   RotateCcw,
+  Trash2,
   Truck,
   X,
 } from 'lucide-react';
@@ -65,6 +68,10 @@ interface Warehouse3DViewportProps {
   onEnqueueMove: (cmd: Omit<PalletMoveCommand, 'id'>) => void;
   onOpenPalletDetail: (palletId: string) => void;
   onInstantRelocate: (palletId: string, toSlot: number) => void;
+  onQuickInbound3D: () => void;
+  onQuickOutbound3D: () => void;
+  onClearRacks3D: () => void;
+  focusSlotRequest?: { slotIndex: number; nonce: number } | null;
 }
 
 // Pre-allocated math helpers outside animation loop (zero GC)
@@ -76,11 +83,15 @@ const _hiColor = new THREE.Color(0xffffff);
 const _dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _rayHit = new THREE.Vector3();
 
+const TRUCK_BED_Y = 0.78;
+
 interface Waypoint {
   pos: THREE.Vector3;
   yaw: number;
   forkY: number;
-  action?: 'attach' | 'detach' | 'none';
+  truckPos?: THREE.Vector3;
+  action?: 'attach' | 'detach' | 'detach_to_truck' | 'none';
+  phaseLabel?: string;
 }
 
 interface ActiveAnim {
@@ -90,9 +101,12 @@ interface ActiveAnim {
   segProgress: number;
   palletMesh: THREE.Group;
   attached: boolean;
+  onTruck: boolean;
   startPos: THREE.Vector3;
   startYaw: number;
   startForkY: number;
+  startTruckPos: THREE.Vector3;
+  slotBeaconMat?: THREE.MeshBasicMaterial | null;
 }
 
 export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
@@ -110,6 +124,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   onEnqueueMove,
   onOpenPalletDetail,
   onInstantRelocate,
+  onQuickInbound3D,
+  onQuickOutbound3D,
+  onClearRacks3D,
+  focusSlotRequest,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const abcResult = React.useMemo(() => computeAbcClassification(pallets), [pallets]);
@@ -197,6 +215,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     applyPreset: (preset: CameraPreset) => void;
     flyToSlot: (slotIdx: number) => void;
     rebuildScene: () => void;
+    resetAnimations: () => void;
     requestRender: () => void;
   } | null>(null);
 
@@ -262,8 +281,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     domEl.addEventListener('webglcontextrestored', onContextRestored);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x0c0e10);
-    scene.fog = new THREE.FogExp2(0x0c0e10, 0.0055);
+    scene.background = new THREE.Color(0xdce6f0);
+    scene.fog = new THREE.FogExp2(0xdce6f0, 0.004);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -277,8 +296,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     controls.minDistance = 5;
     controls.maxDistance = 260;
 
-    // 3-Point Studio Lighting Rig
-    const hemi = new THREE.HemisphereLight(0x9ec5e6, 0x1a1d22, 0.85);
+    // 3-Point Daylight Studio Lighting Rig
+    const hemi = new THREE.HemisphereLight(0xf8fafc, 0x94a3b8, 1.05);
     scene.add(hemi);
 
     const keyLight = new THREE.DirectionalLight(0xfff1dc, 1.35);
@@ -310,11 +329,13 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     const rackGroup = new THREE.Group();
     const slotGroup = new THREE.Group();
     const dynamicGroup = new THREE.Group();
-    scene.add(staticGroup, rackGroup, slotGroup, dynamicGroup);
+    const motionVisualGroup = new THREE.Group();
+    scene.add(staticGroup, rackGroup, slotGroup, dynamicGroup, motionVisualGroup);
 
-    // Forklift rig (always ready in warehouse staging area)
+    // Forklift & Cargo Truck rigs at dock
     const forklift: ForkliftRig = createForkliftModel(shadowTex);
-    dynamicGroup.add(forklift.root);
+    const cargoTruck: CargoTruckRig = createCargoTruckModel(shadowTex);
+    dynamicGroup.add(forklift.root, cargoTruck.root);
 
     // Drag preview helpers
     const dragSnapBox = new THREE.LineSegments(
@@ -361,12 +382,63 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         : { dx: p.plW * 0.9, dy: p.plH * 0.92, dz: p.plL * 0.9 };
     }
 
-    function positionForkliftIdle() {
+    function getDockGeometryInfo(p: WarehouseParams, l: WarehouseLayout) {
+      const dockPos = getDockWorldPos(p, l);
+      const dirOut = l.alongLength
+        ? new THREE.Vector3(-1, 0, 0)
+        : new THREE.Vector3(0, 0, -1);
+      const yawToTruck = Math.atan2(-dirOut.z, dirOut.x);
+      const bedCenter = new THREE.Vector3(
+        dockPos.x + dirOut.x * 1.4,
+        0,
+        dockPos.z + dirOut.z * 1.4
+      );
+      const truckParkedPos = new THREE.Vector3(
+        bedCenter.x + dirOut.x * 1.95,
+        0,
+        bedCenter.z + dirOut.z * 1.95
+      );
+      const truckAwayPos = new THREE.Vector3(
+        truckParkedPos.x + dirOut.x * 7.2,
+        0,
+        truckParkedPos.z + dirOut.z * 7.2
+      );
+      const dockStand = new THREE.Vector3(
+        bedCenter.x - dirOut.x * 1.4,
+        0,
+        bedCenter.z - dirOut.z * 1.4
+      );
+      const dockTurnStand = new THREE.Vector3(
+        dockStand.x - dirOut.x * 1.2,
+        0,
+        dockStand.z - dirOut.z * 1.2
+      );
+      const crossCoord = -2.2;
+      const crossDockPos = l.alongLength
+        ? new THREE.Vector3(crossCoord, 0, dockTurnStand.z)
+        : new THREE.Vector3(dockTurnStand.x, 0, crossCoord);
+      return {
+        dockPos,
+        dirOut,
+        yawToTruck,
+        bedCenter,
+        truckParkedPos,
+        truckAwayPos,
+        dockStand,
+        dockTurnStand,
+        crossDockPos,
+      };
+    }
+
+    function positionVehiclesIdle() {
       const { params: p, layout: l } = stateRef.current;
-      const dock = getDockWorldPos(p, l);
-      forklift.root.position.set(dock.x - 2.4, 0, dock.z);
-      forklift.root.rotation.y = 0;
+      const dInfo = getDockGeometryInfo(p, l);
+      forklift.root.position.copy(dInfo.dockTurnStand);
+      forklift.root.rotation.y = dInfo.yawToTruck;
       forklift.carriage.position.y = 0.18;
+
+      cargoTruck.root.position.copy(dInfo.truckParkedPos);
+      cargoTruck.root.rotation.y = dInfo.yawToTruck;
     }
 
     function applyCameraPreset(preset: CameraPreset, immediate = false) {
@@ -375,8 +447,13 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       const cz = p.W / 2;
       const span = Math.max(p.L, p.W, p.H);
 
-      let nextPos = new THREE.Vector3(cx + span * 0.72, span * 0.58, cz + span * 0.75);
-      let nextTarget = new THREE.Vector3(cx, p.H * 0.25, cz);
+      // Overview sits on the open dock/front-3/4 corner so cargo truck, dock, cross-aisle & rack bays are unobstructed
+      let nextPos = l.alongLength
+        ? new THREE.Vector3(-span * 0.42, span * 0.54, cz + span * 0.72)
+        : new THREE.Vector3(cx + span * 0.72, span * 0.54, -span * 0.42);
+      let nextTarget = l.alongLength
+        ? new THREE.Vector3(cx * 0.65, p.H * 0.16, cz)
+        : new THREE.Vector3(cx, p.H * 0.16, cz * 0.65);
 
       if (preset === 'top') {
         nextPos = new THREE.Vector3(cx, span * 1.28, cz + 0.01);
@@ -384,16 +461,21 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       } else if (preset === 'aisle') {
         const aisleCoord = getAisleOffsetForRow(0, p, l);
         if (l.alongLength) {
-          nextPos = new THREE.Vector3(-4, Math.min(4.2, p.H * 0.5), aisleCoord);
-          nextTarget = new THREE.Vector3(p.L * 0.55, p.H * 0.3, aisleCoord);
+          nextPos = new THREE.Vector3(-5.5, Math.min(4.8, p.H * 0.56), aisleCoord);
+          nextTarget = new THREE.Vector3(p.L * 0.55, p.H * 0.28, aisleCoord);
         } else {
-          nextPos = new THREE.Vector3(aisleCoord, Math.min(4.2, p.H * 0.5), -4);
-          nextTarget = new THREE.Vector3(aisleCoord, p.H * 0.3, p.W * 0.55);
+          nextPos = new THREE.Vector3(aisleCoord, Math.min(4.8, p.H * 0.56), -5.5);
+          nextTarget = new THREE.Vector3(aisleCoord, p.H * 0.28, p.W * 0.55);
         }
       } else if (preset === 'dock') {
         const dock = getDockWorldPos(p, l);
-        nextPos = new THREE.Vector3(dock.x - 9, 6.5, dock.z + 9);
-        nextTarget = new THREE.Vector3(dock.x + 4, 1.4, dock.z);
+        if (l.alongLength) {
+          nextPos = new THREE.Vector3(dock.x - 13.5, 11.2, dock.z + 15);
+          nextTarget = new THREE.Vector3(dock.x + 4.5, 1.2, dock.z);
+        } else {
+          nextPos = new THREE.Vector3(dock.x + 15, 11.2, dock.z - 13.5);
+          nextTarget = new THREE.Vector3(dock.x, 1.2, dock.z + 4.5);
+        }
       }
 
       if (immediate || isSoftwareGl) {
@@ -415,7 +497,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       const { row, col, lvl } = slotIndexToRCL(slotIdx, l);
       const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
       const goalTarget = pos.clone();
-      const goalPos = pos.clone().add(new THREE.Vector3(8, 6.5, 9));
+      const offset = l.alongLength
+        ? new THREE.Vector3(-11.5, 9.5, 14)
+        : new THREE.Vector3(14, 9.5, -11.5);
+      const goalPos = pos.clone().add(offset);
       if (isSoftwareGl) {
         camera.position.copy(goalPos);
         controls.target.copy(goalTarget);
@@ -465,11 +550,11 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       keyLight.shadow.camera.bottom = -halfSpan;
       keyLight.shadow.camera.updateProjectionMatrix();
 
-      // Extended dark ground apron so warehouse isn't floating in void
+      // Extended soft slate ground apron so warehouse sits in clean daylight studio
       const apronGeo = new THREE.PlaneGeometry(L * 4, W * 4);
       const apronMat = new THREE.MeshStandardMaterial({
-        color: 0x0f1215,
-        roughness: 0.98,
+        color: 0xd3dde8,
+        roughness: 0.96,
         metalness: 0.0,
       });
       const apron = new THREE.Mesh(apronGeo, apronMat);
@@ -492,75 +577,65 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       floor.receiveShadow = true;
       staticGroup.add(floor);
 
-      // Loading / Staging Dock pad at entrance
-      const dockPos = getDockWorldPos(p, l);
-      const dockPadGeo = new THREE.PlaneGeometry(5.5, 5.5);
+      // Loading Dock bay apron extending under cargo truck & cross-aisle approach
+      const dInfo = getDockGeometryInfo(p, l);
+      const dockPos = dInfo.dockPos;
+      const bayLen = Math.abs(l.alongLength ? dockPos.x : dockPos.z) + 8.5;
+      const bayWidth = 4.6;
+      const bayCenterX = l.alongLength ? -bayLen / 2 : dockPos.x;
+      const bayCenterZ = l.alongLength ? dockPos.z : -bayLen / 2;
+
+      const dockPadGeo = l.alongLength
+        ? new THREE.PlaneGeometry(bayLen, bayWidth)
+        : new THREE.PlaneGeometry(bayWidth, bayLen);
       const dockPadMat = new THREE.MeshStandardMaterial({
-        color: 0x242a32,
+        color: 0x94a3b8,
         roughness: 0.85,
         metalness: 0.05,
       });
       const dockPad = new THREE.Mesh(dockPadGeo, dockPadMat);
       dockPad.rotation.x = -Math.PI / 2;
-      dockPad.position.set(dockPos.x, 0.005, dockPos.z);
+      dockPad.position.set(bayCenterX, 0.005, bayCenterZ);
       dockPad.receiveShadow = true;
       staticGroup.add(dockPad);
 
+      const dockBorderGeo = l.alongLength
+        ? new THREE.BoxGeometry(bayLen, 0.02, bayWidth)
+        : new THREE.BoxGeometry(bayWidth, 0.02, bayLen);
       const dockBorder = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(5.5, 0.02, 5.5)),
-        new THREE.LineBasicMaterial({ color: 0xff7a29 })
+        new THREE.EdgesGeometry(dockBorderGeo),
+        new THREE.LineBasicMaterial({ color: 0x0f766e })
       );
-      dockBorder.position.set(dockPos.x, 0.02, dockPos.z);
+      dockBorder.position.set(bayCenterX, 0.02, bayCenterZ);
       staticGroup.add(dockBorder);
 
-      const dockLabel = createLabelSprite('BÃI XUẤT / NHẬP', '#ff7a29');
-      dockLabel.position.set(dockPos.x, 2.3, dockPos.z);
+      // Center guide stripe inside loading bay
+      const guideLen = bayLen - 1.2;
+      const guideGeo = l.alongLength
+        ? new THREE.PlaneGeometry(guideLen, 0.14)
+        : new THREE.PlaneGeometry(0.14, guideLen);
+      const guideMesh = new THREE.Mesh(
+        guideGeo,
+        new THREE.MeshBasicMaterial({ color: 0x0f766e, transparent: true, opacity: 0.65 })
+      );
+      guideMesh.rotation.x = -Math.PI / 2;
+      guideMesh.position.set(bayCenterX, 0.012, bayCenterZ);
+      staticGroup.add(guideMesh);
+
+      const dockLabel = createLabelSprite('BÃI XE NHẬP / XUẤT', '#0f766e');
+      dockLabel.position.set(
+        dInfo.truckParkedPos.x,
+        3.25,
+        dInfo.truckParkedPos.z
+      );
       staticGroup.add(dockLabel);
-
-      // Staging Area (Khu đệm & kiểm tra QC - SOP Bước 2-3)
-      const stagingPos = getStagingZonePos(p, l);
-      const stagingPad = new THREE.Mesh(
-        new THREE.PlaneGeometry(4.4, 4.4),
-        new THREE.MeshStandardMaterial({ color: 0x1e2833, roughness: 0.85, metalness: 0.05 })
-      );
-      stagingPad.rotation.x = -Math.PI / 2;
-      stagingPad.position.set(stagingPos.x, 0.005, stagingPos.z);
-      staticGroup.add(stagingPad);
-      const stagingBorder = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(4.4, 0.02, 4.4)),
-        new THREE.LineBasicMaterial({ color: 0x4d8fb5 })
-      );
-      stagingBorder.position.set(stagingPos.x, 0.02, stagingPos.z);
-      staticGroup.add(stagingBorder);
-      const stagingLabel = createLabelSprite('STAGING · QC', '#4d8fb5');
-      stagingLabel.position.set(stagingPos.x, 2.1, stagingPos.z);
-      staticGroup.add(stagingLabel);
-
-      // Quarantine Zone (Khu biệt trữ hàng lỗi - SOP Bước 3)
-      const quarPos = getQuarantineZonePos(p, l);
-      const quarPad = new THREE.Mesh(
-        new THREE.PlaneGeometry(4.4, 4.4),
-        new THREE.MeshStandardMaterial({ color: 0x2c1d1d, roughness: 0.85, metalness: 0.05 })
-      );
-      quarPad.rotation.x = -Math.PI / 2;
-      quarPad.position.set(quarPos.x, 0.005, quarPos.z);
-      staticGroup.add(quarPad);
-      const quarBorder = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(4.4, 0.02, 4.4)),
-        new THREE.LineBasicMaterial({ color: 0xc94f4f })
-      );
-      quarBorder.position.set(quarPos.x, 0.02, quarPos.z);
-      staticGroup.add(quarBorder);
-      const quarLabel = createLabelSprite('BIỆT TRỮ (QUARANTINE)', '#e07a7a');
-      quarLabel.position.set(quarPos.x, 2.1, quarPos.z);
-      staticGroup.add(quarLabel);
 
       // Warehouse grid & wireframe envelope
       const grid = new THREE.GridHelper(
         Math.max(L, W) * 1.1,
         Math.round(Math.max(L, W) / 2),
-        0x2e353d,
-        0x1d2228
+        0x94a3b8,
+        0xb8c4d0
       );
       grid.position.set(L / 2, 0.01, W / 2);
       (grid.material as THREE.Material).polygonOffset = true;
@@ -570,9 +645,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       const wire = new THREE.LineSegments(
         new THREE.EdgesGeometry(new THREE.BoxGeometry(L, H, W)),
         new THREE.LineBasicMaterial({
-          color: 0x4d8fb5,
+          color: 0x0284c7,
           transparent: true,
-          opacity: 0.45,
+          opacity: 0.4,
         })
       );
       wire.position.set(L / 2, H / 2, W / 2);
@@ -593,7 +668,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
 
         const uprightGeo = new THREE.BoxGeometry(0.08, rackHeight, 0.08);
         const uprightMat = new THREE.MeshStandardMaterial({
-          color: 0x386688,
+          color: 0x334155,
           roughness: 0.42,
           metalness: 0.72,
         });
@@ -605,7 +680,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           ? new THREE.BoxGeometry(beamLen, 0.07, 0.06)
           : new THREE.BoxGeometry(0.06, 0.07, beamLen);
         const beamMat = new THREE.MeshStandardMaterial({
-          color: 0xd96822,
+          color: 0x0f766e,
           roughness: 0.45,
           metalness: 0.45,
         });
@@ -743,6 +818,13 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       slotHitBoxes = new THREE.InstancedMesh(hitGeo, hitMat, instCount);
       slotHitBoxes.layers.set(1);
 
+      const inboundPendingSlots = new Set<number>();
+      for (const qCmd of moveQueueRef.current) {
+        if (qCmd.kind === 'inbound' && qCmd.toSlot !== null) {
+          inboundPendingSlots.add(qCmd.toSlot);
+        }
+      }
+
       for (let idx = 0; idx < instCount; idx++) {
         const { row, col, lvl } = slotIndexToRCL(idx, l);
         const pos = palletWorldPos(row, col, lvl, p, l, _v3A);
@@ -755,7 +837,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         slotHitBoxes.setMatrixAt(idx, _dummy.matrix);
 
         const occupied = occupiedSlotToPallet.get(idx);
-        const isHiddenTransit = hiddenSlots.has(idx);
+        const isHiddenTransit = hiddenSlots.has(idx) || inboundPendingSlots.has(idx);
 
         if (occupied && !isHiddenTransit) {
           // Wood base
@@ -842,21 +924,25 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       if (targetIdx !== null && targetIdx >= 0 && targetIdx < l.total && labelText) {
         const { row, col, lvl } = slotIndexToRCL(targetIdx, l);
         const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
-        highlightSprite = createLabelSprite(labelText, '#ff7a29');
+        highlightSprite = createLabelSprite(labelText, '#0f766e');
         highlightSprite.position.set(pos.x, pos.y + p.plH / 2 + 0.65, pos.z);
         dynamicGroup.add(highlightSprite);
       }
     }
 
     /**
-     * Builds collision-free 3D forklift path waypoints between rack slots and dock.
+     * Builds collision-free 3D cargo truck + forklift path waypoints between rack slots and dock.
+     * Forklift always drives nose-first along aisles and rotates in place before engaging racks.
      */
     function buildMoveWaypoints(cmd: PalletMoveCommand): Waypoint[] {
       const { params: p, layout: l } = stateRef.current;
       const crossCoord = -2.2;
-      const dockPos = getDockWorldPos(p, l);
-      const travelForkY = 0.2;
+      const dInfo = getDockGeometryInfo(p, l);
+      const travelForkY = 0.22;
       const wps: Waypoint[] = [];
+
+      const yawAlongCross = (fromV: THREE.Vector3, toV: THREE.Vector3) =>
+        Math.atan2(-(toV.z - fromV.z), toV.x - fromV.x);
 
       const slotCoordInfo = (slotIdx: number) => {
         const { row, col, lvl } = slotIndexToRCL(slotIdx, l);
@@ -869,7 +955,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           ? new THREE.Vector3(slotPos.x, 0, aisleOffset)
           : new THREE.Vector3(aisleOffset, 0, slotPos.z);
 
-        // Pull-back distance so forklift forks reach into the slot center
+        // Direction into rack bay
         const dirToSlot = new THREE.Vector3(
           slotPos.x - aisleStand.x,
           0,
@@ -893,6 +979,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const yawBackAisle = l.alongLength ? Math.PI : Math.PI / 2;
 
         return {
+          row,
+          col,
+          lvl,
+          label: locLabel(row, col, lvl),
           slotPos,
           aisleStand,
           engageStand,
@@ -908,7 +998,14 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const src = slotCoordInfo(cmd.fromSlot);
         const dst = slotCoordInfo(cmd.toSlot);
 
-        wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
+        // Drive into source aisle nose-first, then turn to face slot
+        wps.push({
+          pos: src.aisleEntry.clone(),
+          yaw: src.yawAlongAisle,
+          forkY: travelForkY,
+          phaseLabel: `Xe nâng tới ${src.label} lấy ${cmd.palletCode}`,
+        });
+        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY });
         wps.push({
           pos: src.engageStand.clone(),
@@ -916,18 +1013,34 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           forkY: src.rackY,
           action: 'attach',
         });
-        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.12 });
+        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.16 });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
 
-        // If different row/aisle, route via cross-aisle
-        const srcR = slotIndexToRCL(cmd.fromSlot, l).row;
-        const dstR = slotIndexToRCL(cmd.toSlot, l).row;
-        if (Math.abs(src.aisleEntry.distanceTo(dst.aisleEntry)) > 0.25 || srcR !== dstR) {
-          wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
+        // Route via cross-aisle if changing row
+        if (Math.abs(src.aisleEntry.distanceTo(dst.aisleEntry)) > 0.25 || src.row !== dst.row) {
+          wps.push({
+            pos: src.aisleEntry.clone(),
+            yaw: src.yawBackAisle,
+            forkY: travelForkY,
+            phaseLabel: `Chuyển ${cmd.palletCode} sang ${dst.label}`,
+          });
+          wps.push({
+            pos: dst.aisleEntry.clone(),
+            yaw: yawAlongCross(src.aisleEntry, dst.aisleEntry),
+            forkY: travelForkY,
+          });
           wps.push({ pos: dst.aisleEntry.clone(), yaw: dst.yawAlongAisle, forkY: travelForkY });
+        } else {
+          wps.push({
+            pos: dst.aisleStand.clone(),
+            yaw: dst.slotPos.x >= src.slotPos.x ? dst.yawAlongAisle : dst.yawBackAisle,
+            forkY: travelForkY,
+            phaseLabel: `Chuyển ${cmd.palletCode} sang ${dst.label}`,
+          });
         }
 
-        wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: dst.rackY + 0.08 });
+        wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawAlongAisle, forkY: travelForkY });
+        wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: dst.rackY + 0.12 });
         wps.push({
           pos: dst.engageStand.clone(),
           yaw: dst.yawFacingSlot,
@@ -937,11 +1050,47 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: travelForkY });
       } else if (cmd.kind === 'inbound' && cmd.toSlot !== null) {
         const dst = slotCoordInfo(cmd.toSlot);
-        const dockStand = new THREE.Vector3(dockPos.x - 1.4, 0, dockPos.z);
-        wps.push({ pos: dockStand.clone(), yaw: 0, forkY: 0.05, action: 'attach' });
-        wps.push({ pos: dockStand.clone(), yaw: 0, forkY: travelForkY });
+        // 1. Cargo truck drives into loading bay with pallet on bed; forklift stands ready facing truck
+        wps.push({
+          pos: dInfo.dockTurnStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: TRUCK_BED_Y,
+          truckPos: dInfo.truckParkedPos.clone(),
+          phaseLabel: `1/3 · Xe tải chở ${cmd.palletCode} vào bãi`,
+        });
+        // 2. Forklift slides forks under pallet on truck bed and picks it up
+        wps.push({
+          pos: dInfo.dockStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: TRUCK_BED_Y,
+          truckPos: dInfo.truckParkedPos.clone(),
+          action: 'attach',
+          phaseLabel: `2/3 · Xe nâng lấy ${cmd.palletCode} từ xe tải`,
+        });
+        // 3. Lift pallet off truck bed and back out cleanly
+        wps.push({
+          pos: dInfo.dockTurnStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: TRUCK_BED_Y + 0.24,
+        });
+        // 4. Turn into cross-aisle and travel to target row aisle
+        wps.push({
+          pos: dInfo.crossDockPos.clone(),
+          yaw: dst.yawAlongAisle,
+          forkY: travelForkY,
+          phaseLabel: `3/3 · Xe nâng đưa ${cmd.palletCode} vào ${dst.label}`,
+        });
+        if (dInfo.crossDockPos.distanceTo(dst.aisleEntry) > 0.25) {
+          wps.push({
+            pos: dst.aisleEntry.clone(),
+            yaw: yawAlongCross(dInfo.crossDockPos, dst.aisleEntry),
+            forkY: travelForkY,
+          });
+        }
         wps.push({ pos: dst.aisleEntry.clone(), yaw: dst.yawAlongAisle, forkY: travelForkY });
-        wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: dst.rackY + 0.08 });
+        // 5. Drive nose-first down aisle to target bay, then turn 90deg and place pallet into rack
+        wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawAlongAisle, forkY: travelForkY });
+        wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: dst.rackY + 0.14 });
         wps.push({
           pos: dst.engageStand.clone(),
           yaw: dst.yawFacingSlot,
@@ -951,8 +1100,27 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: travelForkY });
       } else if (cmd.kind === 'outbound' && cmd.fromSlot !== null) {
         const src = slotCoordInfo(cmd.fromSlot);
-        const dockStand = new THREE.Vector3(dockPos.x - 1.4, 0, dockPos.z);
-        wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
+        // 1. Forklift drives along cross-aisle & nose-first down rack aisle to source slot
+        if (dInfo.crossDockPos.distanceTo(src.aisleEntry) > 0.25) {
+          wps.push({
+            pos: dInfo.crossDockPos.clone(),
+            yaw: yawAlongCross(dInfo.dockTurnStand, dInfo.crossDockPos),
+            forkY: travelForkY,
+            phaseLabel: `1/3 · Xe nâng tới ${src.label} lấy ${cmd.palletCode}`,
+          });
+          wps.push({
+            pos: src.aisleEntry.clone(),
+            yaw: yawAlongCross(dInfo.crossDockPos, src.aisleEntry),
+            forkY: travelForkY,
+          });
+        }
+        wps.push({
+          pos: src.aisleEntry.clone(),
+          yaw: src.yawAlongAisle,
+          forkY: travelForkY,
+          phaseLabel: `1/3 · Xe nâng tới ${src.label} lấy ${cmd.palletCode}`,
+        });
+        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY });
         wps.push({
           pos: src.engageStand.clone(),
@@ -960,14 +1128,155 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           forkY: src.rackY,
           action: 'attach',
         });
-        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.12 });
-        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
+        // 2. Lift pallet off rack, back out, and return to loading bay
+        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.16 });
+        wps.push({
+          pos: src.aisleStand.clone(),
+          yaw: src.yawBackAisle,
+          forkY: travelForkY,
+          phaseLabel: `2/3 · Đưa ${cmd.palletCode} ra bãi chất lên xe tải`,
+        });
         wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
-        wps.push({ pos: dockStand.clone(), yaw: Math.PI, forkY: travelForkY });
-        wps.push({ pos: dockStand.clone(), yaw: Math.PI, forkY: 0.05, action: 'detach' });
+        if (src.aisleEntry.distanceTo(dInfo.crossDockPos) > 0.25) {
+          wps.push({
+            pos: dInfo.crossDockPos.clone(),
+            yaw: yawAlongCross(src.aisleEntry, dInfo.crossDockPos),
+            forkY: travelForkY,
+          });
+        }
+        // 3. Face cargo truck & lift pallet to flatbed height
+        wps.push({
+          pos: dInfo.dockTurnStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: TRUCK_BED_Y + 0.18,
+          truckPos: dInfo.truckParkedPos.clone(),
+        });
+        wps.push({
+          pos: dInfo.dockStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: TRUCK_BED_Y,
+          truckPos: dInfo.truckParkedPos.clone(),
+          action: 'detach_to_truck',
+        });
+        // 4. Forklift backs clear & cargo truck drives out with pallet
+        wps.push({
+          pos: dInfo.dockTurnStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: travelForkY,
+          phaseLabel: `3/3 · Xe tải chở ${cmd.palletCode} xuất kho`,
+        });
+        wps.push({
+          pos: dInfo.dockTurnStand.clone(),
+          yaw: dInfo.yawToTruck,
+          forkY: travelForkY,
+          truckPos: dInfo.truckAwayPos.clone(),
+        });
       }
 
       return wps;
+    }
+
+    function buildMotionVisuals(
+      cmd: PalletMoveCommand,
+      waypoints: Waypoint[],
+      dims: { dx: number; dy: number; dz: number }
+    ): THREE.MeshBasicMaterial | null {
+      disposeGroupChildren(motionVisualGroup);
+      const { params: p, layout: l } = stateRef.current;
+
+      const accentHex =
+        cmd.kind === 'inbound' ? 0x0284c7 : cmd.kind === 'outbound' ? 0x0f766e : 0xd97706;
+      const accentCss =
+        cmd.kind === 'inbound' ? '#0284c7' : cmd.kind === 'outbound' ? '#0f766e' : '#d97706';
+
+      // 1. Floor route line tracing forklift movement path
+      const routePts: THREE.Vector3[] = [];
+      for (const wp of waypoints) {
+        const pt = new THREE.Vector3(wp.pos.x, 0.08, wp.pos.z);
+        if (routePts.length === 0 || routePts[routePts.length - 1].distanceTo(pt) > 0.15) {
+          routePts.push(pt);
+        }
+      }
+      if (routePts.length >= 2) {
+        const lineGeo = new THREE.BufferGeometry().setFromPoints(routePts);
+        const lineMat = new THREE.LineBasicMaterial({
+          color: accentHex,
+          transparent: true,
+          opacity: 0.9,
+        });
+        const routeLine = new THREE.Line(lineGeo, lineMat);
+        motionVisualGroup.add(routeLine);
+
+        // Glowing waypoint beads along floor path for crisp readability
+        const nodeGeo = new THREE.SphereGeometry(0.14, 10, 10);
+        const nodeMat = new THREE.MeshBasicMaterial({ color: accentHex });
+        for (let i = 0; i < routePts.length - 1; i++) {
+          const a = routePts[i];
+          const b = routePts[i + 1];
+          const segLen = a.distanceTo(b);
+          const steps = Math.max(1, Math.floor(segLen / 2.6));
+          for (let s = 0; s < steps; s++) {
+            const pLerp = new THREE.Vector3().lerpVectors(a, b, s / steps);
+            const dot = new THREE.Mesh(nodeGeo, nodeMat);
+            dot.position.copy(pLerp);
+            motionVisualGroup.add(dot);
+          }
+        }
+      }
+
+      // 2. Highlighted target/source rack slot wireframe & translucent glow box + label
+      let slotBeaconMat: THREE.MeshBasicMaterial | null = null;
+      const focusSlot = cmd.kind === 'inbound' ? cmd.toSlot : cmd.fromSlot;
+      if (focusSlot !== null && focusSlot >= 0 && focusSlot < l.total) {
+        const { row, col, lvl } = slotIndexToRCL(focusSlot, l);
+        const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
+        const slotLbl = locLabel(row, col, lvl);
+
+        const boxGeo = new THREE.BoxGeometry(dims.dx * 1.04, dims.dy * 1.04, dims.dz * 1.04);
+        slotBeaconMat = new THREE.MeshBasicMaterial({
+          color: accentHex,
+          transparent: true,
+          opacity: 0.24,
+          depthWrite: false,
+        });
+        const beaconBox = new THREE.Mesh(boxGeo, slotBeaconMat);
+        beaconBox.position.copy(pos);
+        motionVisualGroup.add(beaconBox);
+
+        const beaconEdges = new THREE.LineSegments(
+          new THREE.EdgesGeometry(boxGeo),
+          new THREE.LineBasicMaterial({ color: accentHex })
+        );
+        beaconEdges.position.copy(pos);
+        motionVisualGroup.add(beaconEdges);
+
+        const badgeText =
+          cmd.kind === 'inbound'
+            ? `NHẬP VÀO ĐÂY · ${slotLbl}`
+            : cmd.kind === 'outbound'
+            ? `LẤY TẠI ĐÂY · ${slotLbl}`
+            : `LẤY · ${slotLbl}`;
+        const slotSpr = createLabelSprite(badgeText, accentCss);
+        slotSpr.position.set(pos.x, pos.y + dims.dy / 2 + 0.85, pos.z);
+        motionVisualGroup.add(slotSpr);
+      }
+
+      if (cmd.kind === 'relocate' && cmd.toSlot !== null && cmd.toSlot >= 0 && cmd.toSlot < l.total) {
+        const { row, col, lvl } = slotIndexToRCL(cmd.toSlot, l);
+        const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
+        const dstGeo = new THREE.BoxGeometry(dims.dx * 1.04, dims.dy * 1.04, dims.dz * 1.04);
+        const dstEdges = new THREE.LineSegments(
+          new THREE.EdgesGeometry(dstGeo),
+          new THREE.LineBasicMaterial({ color: 0x22d3ee })
+        );
+        dstEdges.position.copy(pos);
+        motionVisualGroup.add(dstEdges);
+        const dstSpr = createLabelSprite(`ĐẶT VÀO · ${locLabel(row, col, lvl)}`, '#22d3ee');
+        dstSpr.position.set(pos.x, pos.y + dims.dy / 2 + 0.85, pos.z);
+        motionVisualGroup.add(dstSpr);
+      }
+
+      return slotBeaconMat;
     }
 
     function startNextQueuedAnimation() {
@@ -975,6 +1284,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       const cmd = moveQueueRef.current[0];
       const { params: p, layout: l } = stateRef.current;
       const dims = getDimsForPallet(p, l);
+      const dInfo = getDockGeometryInfo(p, l);
 
       const lvlForColor =
         cmd.fromSlot !== null
@@ -982,28 +1292,58 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           : cmd.toSlot !== null
           ? slotIndexToRCL(cmd.toSlot, l).lvl
           : 0;
-      const cargoColor = LEVEL_COLORS[lvlForColor % LEVEL_COLORS.length];
+      const palForColor = stateRef.current.pallets.find((x) => x.id === cmd.palletId);
+      const abcCls = palForColor ? stateRef.current.abcClassMap.get(palForColor.id) : undefined;
+      const cargoColor = palForColor
+        ? getPalletCargoColorHex(palForColor, lvlForColor, stateRef.current.colorViewMode, abcCls)
+        : LEVEL_COLORS[lvlForColor % LEVEL_COLORS.length];
       const palletMesh = createCompositePalletMesh(dims.dx, dims.dy, dims.dz, cargoColor, cargoTex);
 
-      if (cmd.fromSlot !== null) {
+      // Attach floating tracking badge directly above moving pallet
+      const badgeColor =
+        cmd.kind === 'inbound' ? '#0284c7' : cmd.kind === 'outbound' ? '#0f766e' : '#d97706';
+      const badgePrefix =
+        cmd.kind === 'inbound' ? 'NHẬP' : cmd.kind === 'outbound' ? 'XUẤT' : 'CHUYỂN';
+      const palletTag = createLabelSprite(`${badgePrefix}: ${cmd.palletCode}`, badgeColor);
+      palletTag.position.set(0, dims.dy + 0.65, 0);
+      palletMesh.add(palletTag);
+
+      let onTruck = false;
+      if (cmd.kind === 'inbound' && cmd.toSlot !== null) {
+        hiddenSlots.add(cmd.toSlot);
+        rebuildSlots();
+        // Start truck outside bay carrying the inbound pallet on its flatbed
+        cargoTruck.root.position.copy(dInfo.truckAwayPos);
+        cargoTruck.root.rotation.y = dInfo.yawToTruck;
+        cargoTruck.cargoAnchor.add(palletMesh);
+        palletMesh.position.set(0, 0, 0);
+        palletMesh.rotation.set(0, 0, 0);
+        onTruck = true;
+      } else if (cmd.fromSlot !== null) {
         const { row, col, lvl } = slotIndexToRCL(cmd.fromSlot, l);
         const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
         palletMesh.position.set(pos.x, pos.y - dims.dy / 2, pos.z);
         hiddenSlots.add(cmd.fromSlot);
         rebuildSlots();
+        dynamicGroup.add(palletMesh);
+        cargoTruck.root.position.copy(dInfo.truckParkedPos);
+        cargoTruck.root.rotation.y = dInfo.yawToTruck;
       } else {
-        const dockPos = getDockWorldPos(p, l);
-        palletMesh.position.set(dockPos.x, 0, dockPos.z);
+        palletMesh.position.set(dInfo.dockPos.x, 0, dInfo.dockPos.z);
+        dynamicGroup.add(palletMesh);
       }
-      dynamicGroup.add(palletMesh);
 
       const waypoints = buildMoveWaypoints(cmd);
       if (waypoints.length === 0) {
         dynamicGroup.remove(palletMesh);
+        cargoTruck.cargoAnchor.remove(palletMesh);
+        disposeGroupChildren(motionVisualGroup);
         hiddenSlots.clear();
         callbacksRef.current.onCompleteMove(cmd);
         return;
       }
+
+      const slotBeaconMat = buildMotionVisuals(cmd, waypoints, dims);
 
       activeAnim = {
         cmd,
@@ -1012,18 +1352,22 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         segProgress: 0,
         palletMesh,
         attached: false,
+        onTruck,
         startPos: forklift.root.position.clone(),
         startYaw: forklift.root.rotation.y,
         startForkY: forklift.carriage.position.y,
+        startTruckPos: cargoTruck.root.position.clone(),
+        slotBeaconMat,
       };
 
-      const actionDesc =
-        cmd.kind === 'inbound'
-          ? `Đang nhập ${cmd.palletCode} vào kệ`
+      const initialLabel =
+        waypoints[0]?.phaseLabel ||
+        (cmd.kind === 'inbound'
+          ? `Xe 3D đang nhập ${cmd.palletCode}`
           : cmd.kind === 'outbound'
-          ? `Đang xuất ${cmd.palletCode} ra bãi`
-          : `Đang chuyển ${cmd.palletCode}`;
-      callbacksRef.current.setActiveMotionLabel(actionDesc);
+          ? `Xe 3D đang xuất ${cmd.palletCode}`
+          : `Đang chuyển ${cmd.palletCode}`);
+      callbacksRef.current.setActiveMotionLabel(initialLabel);
       requestRender();
     }
 
@@ -1296,7 +1640,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     // Build initial scene
     rebuildStaticAndRacks();
     rebuildSlots();
-    positionForkliftIdle();
+    positionVehiclesIdle();
     applyCameraPreset('overview', true);
 
     if (!isSoftwareGl) {
@@ -1405,15 +1749,28 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         startNextQueuedAnimation();
       }
 
-      // 5. Advance Forklift & Pallet Kinematics
+      // 5. Advance Cargo Truck + Forklift & Pallet Kinematics
       if (activeAnim) {
         needsAnotherFrame = true;
         const wp = activeAnim.waypoints[activeAnim.segIndex];
         const dist = activeAnim.startPos.distanceTo(wp.pos);
+        const truckDist = wp.truckPos ? activeAnim.startTruckPos.distanceTo(wp.truckPos) : 0;
         const liftDelta = Math.abs(activeAnim.startForkY - wp.forkY);
-        const travelSpeed = 7.5 * speedMult;
-        const liftSpeed = 2.4 * speedMult;
-        const duration = Math.max(0.28, dist / travelSpeed, liftDelta / liftSpeed);
+        let dYawTotal = wp.yaw - activeAnim.startYaw;
+        while (dYawTotal > Math.PI) dYawTotal -= Math.PI * 2;
+        while (dYawTotal < -Math.PI) dYawTotal += Math.PI * 2;
+
+        const travelSpeed = 5.8 * speedMult;
+        const truckSpeed = 4.6 * speedMult;
+        const liftSpeed = 2.0 * speedMult;
+        const turnTime = Math.abs(dYawTotal) / (2.8 * speedMult);
+        const duration = Math.max(
+          0.32,
+          dist / travelSpeed,
+          truckDist / truckSpeed,
+          liftDelta / liftSpeed,
+          turnTime
+        );
 
         activeAnim.segProgress = Math.min(1, activeAnim.segProgress + dt / duration);
         const ease =
@@ -1422,18 +1779,27 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
             : 1 - Math.pow(-2 * activeAnim.segProgress + 2, 2) / 2;
 
         forklift.root.position.lerpVectors(activeAnim.startPos, wp.pos, ease);
-
-        // Shortest-angle yaw interpolation
-        let dYaw = wp.yaw - activeAnim.startYaw;
-        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
-        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-        forklift.root.rotation.y = activeAnim.startYaw + dYaw * ease;
+        forklift.root.rotation.y = activeAnim.startYaw + dYawTotal * ease;
 
         forklift.carriage.position.y = THREE.MathUtils.lerp(
           activeAnim.startForkY,
           wp.forkY,
           ease
         );
+
+        if (activeAnim.slotBeaconMat) {
+          activeAnim.slotBeaconMat.opacity = 0.16 + 0.18 * ((Math.sin(elapsed * 6.0) + 1) * 0.5);
+        }
+
+        // Move cargo truck when segment specifies truckPos
+        if (wp.truckPos) {
+          cargoTruck.root.position.lerpVectors(activeAnim.startTruckPos, wp.truckPos, ease);
+          const truckSpin = (truckDist * dt * speedMult) / 0.36;
+          for (const tw of cargoTruck.wheels) {
+            tw.rotation.z -= truckSpin;
+          }
+        }
+        cargoTruck.beacon.rotation.y += dt * 6;
 
         // Spin forklift wheels proportional to linear movement
         const wheelSpin = (dist * dt * speedMult) / 0.25;
@@ -1445,10 +1811,22 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         if (activeAnim.segProgress >= 1) {
           if (wp.action === 'attach' && !activeAnim.attached) {
             activeAnim.attached = true;
-            dynamicGroup.remove(activeAnim.palletMesh);
+            if (activeAnim.onTruck) {
+              cargoTruck.cargoAnchor.remove(activeAnim.palletMesh);
+              activeAnim.onTruck = false;
+            } else {
+              dynamicGroup.remove(activeAnim.palletMesh);
+            }
             forklift.cargoAnchor.add(activeAnim.palletMesh);
             activeAnim.palletMesh.position.set(0, 0, 0);
             activeAnim.palletMesh.rotation.set(0, 0, 0);
+          } else if (wp.action === 'detach_to_truck' && activeAnim.attached) {
+            activeAnim.attached = false;
+            forklift.cargoAnchor.remove(activeAnim.palletMesh);
+            cargoTruck.cargoAnchor.add(activeAnim.palletMesh);
+            activeAnim.palletMesh.position.set(0, 0, 0);
+            activeAnim.palletMesh.rotation.set(0, 0, 0);
+            activeAnim.onTruck = true;
           } else if (wp.action === 'detach' && activeAnim.attached) {
             activeAnim.attached = false;
             forklift.cargoAnchor.remove(activeAnim.palletMesh);
@@ -1473,15 +1851,24 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           activeAnim.startPos.copy(forklift.root.position);
           activeAnim.startYaw = forklift.root.rotation.y;
           activeAnim.startForkY = forklift.carriage.position.y;
+          activeAnim.startTruckPos.copy(cargoTruck.root.position);
 
           if (activeAnim.segIndex >= activeAnim.waypoints.length) {
             const finishedCmd = activeAnim.cmd;
             dynamicGroup.remove(activeAnim.palletMesh);
             forklift.cargoAnchor.remove(activeAnim.palletMesh);
+            cargoTruck.cargoAnchor.remove(activeAnim.palletMesh);
+            disposeGroupChildren(motionVisualGroup);
             hiddenSlots.clear();
             activeAnim = null;
+            positionVehiclesIdle();
             callbacksRef.current.setActiveMotionLabel(null);
             callbacksRef.current.onCompleteMove(finishedCmd);
+          } else {
+            const nextWp = activeAnim.waypoints[activeAnim.segIndex];
+            if (nextWp?.phaseLabel) {
+              callbacksRef.current.setActiveMotionLabel(nextWp.phaseLabel);
+            }
           }
         }
       }
@@ -1530,7 +1917,21 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       rebuildScene: () => {
         rebuildStaticAndRacks();
         rebuildSlots();
-        if (!activeAnim) positionForkliftIdle();
+        if (!activeAnim) positionVehiclesIdle();
+        requestRender();
+      },
+      resetAnimations: () => {
+        if (activeAnim) {
+          dynamicGroup.remove(activeAnim.palletMesh);
+          forklift.cargoAnchor.remove(activeAnim.palletMesh);
+          cargoTruck.cargoAnchor.remove(activeAnim.palletMesh);
+          activeAnim = null;
+        }
+        disposeGroupChildren(motionVisualGroup);
+        hiddenSlots.clear();
+        positionVehiclesIdle();
+        callbacksRef.current.setActiveMotionLabel(null);
+        rebuildSlots();
         requestRender();
       },
       requestRender,
@@ -1554,6 +1955,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       disposeGroupChildren(rackGroup);
       disposeGroupChildren(slotGroup);
       disposeGroupChildren(dynamicGroup);
+      disposeGroupChildren(motionVisualGroup);
       floorTex.dispose();
       cargoTex.dispose();
       shadowTex.dispose();
@@ -1581,12 +1983,16 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     colorViewMode,
   ]);
 
-  // Fly camera when search highlight changes
+  // Fly camera ONLY on explicit locate requests (never auto-zoom during inbound/outbound or 3D clicks)
   useEffect(() => {
-    if (highlightedSlot !== null) {
-      engineRef.current?.flyToSlot(highlightedSlot);
+    if (focusSlotRequest) {
+      engineRef.current?.flyToSlot(focusSlotRequest.slotIndex);
     }
-  }, [highlightedSlot]);
+  }, [focusSlotRequest]);
+
+  useEffect(() => {
+    engineRef.current?.resetAnimations();
+  }, [zoneId]);
 
   // Trigger continuous loop when simulation or queue starts
   useEffect(() => {
@@ -1606,22 +2012,6 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           return locLabel(row, col, lvl);
         })()
       : null;
-
-  const triggerSampleOutbound = () => {
-    const inStock = pallets.filter((p) => !palletStatus(p).out);
-    if (inStock.length === 0) return;
-    const target = selectedPallet && !palletStatus(selectedPallet).out ? selectedPallet : inStock[0];
-    const fromSlot = slotAssignments.get(target.id);
-    if (typeof fromSlot !== 'number') return;
-    onEnqueueMove({
-      kind: 'outbound',
-      palletId: target.id,
-      palletCode: target.code,
-      palletName: target.name,
-      fromSlot,
-      toSlot: null,
-    });
-  };
 
   const triggerDemoRelocate = () => {
     const inStock = pallets.filter((p) => !palletStatus(p).out);
@@ -1648,37 +2038,37 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   };
 
   return (
-    <div className="relative flex-1 min-h-[480px] bg-[#0c0e10] overflow-hidden select-none">
+    <div className="relative flex-1 min-h-[520px] bg-[#dce6f0] overflow-hidden select-none">
       {/* Dedicated WebGL mount container */}
-      <div ref={mountRef} className="w-full h-full min-h-[480px]" />
+      <div ref={mountRef} className="w-full h-full min-h-[520px]" />
 
       {webglError && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#101316]/95 z-20 p-6">
-          <div className="max-w-md border border-[#33383e] bg-[#181c20] p-6 text-center">
-            <p className="text-sm font-medium text-[#e9e7e0] mb-2">{webglError}</p>
-            <p className="text-xs text-[#8b9098]">
+        <div className="absolute inset-0 flex items-center justify-center bg-[#f1f5f9]/95 z-20 p-6">
+          <div className="max-w-md border border-[#cbd5e1] rounded-xl bg-white p-6 text-center shadow-sm">
+            <p className="text-sm font-semibold text-[#0f172a] mb-2">{webglError}</p>
+            <p className="text-xs text-[#64748b]">
               Vui lòng kiểm tra bật tăng tốc phần cứng trình duyệt để hiển thị không gian 3D.
             </p>
           </div>
         </div>
       )}
 
-      {/* Top-Left Minimal Hover / Active Motion Indicator (no pulsing dots, no backdrop-filter) */}
+      {/* Top-Left Minimal Hover / Active Motion Indicator */}
       <div className="pointer-events-none absolute top-3.5 left-3.5 z-10 flex flex-col gap-2 max-w-[320px]">
         {activeMotionLabel && (
-          <div className="pointer-events-auto bg-[#161a1e]/95 border border-[#ff7a29] px-3 py-2 text-xs text-[#e9e7e0] flex items-center gap-2">
-            <Truck className="w-4 h-4 text-[#ff7a29] shrink-0" />
-            <span className="font-mono-tabular truncate">{activeMotionLabel}</span>
+          <div className="pointer-events-auto bg-white/95 border border-[#0f766e] rounded-lg shadow-sm px-3 py-2 text-xs text-[#0f172a] flex items-center gap-2">
+            <Truck className="w-4 h-4 text-[#0f766e] shrink-0" />
+            <span className="font-mono-tabular font-medium truncate">{activeMotionLabel}</span>
           </div>
         )}
 
         {pickingDestinationFor && (
-          <div className="pointer-events-auto bg-[#161a1e]/95 border border-[#22d3ee] px-3 py-2.5 text-xs text-[#e9e7e0] flex items-center justify-between gap-3">
+          <div className="pointer-events-auto bg-white/95 border border-[#0284c7] rounded-lg shadow-sm px-3 py-2.5 text-xs text-[#0f172a] flex items-center justify-between gap-3">
             <span>Nhấp vào ô kệ trống bất kỳ trong 3D để di chuyển pallet tới đó.</span>
             <button
               type="button"
               onClick={() => setPickingDestinationFor(null)}
-              className="text-[#8b9098] hover:text-white shrink-0"
+              className="text-[#64748b] hover:text-[#0f172a] shrink-0 cursor-pointer"
               title="Hủy chọn vị trí"
             >
               <X className="w-4 h-4" />
@@ -1687,40 +2077,40 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         )}
 
         {selectedPallet && !pickingDestinationFor && (
-          <div className="pointer-events-auto bg-[#161a1e]/95 border border-[#33383e] p-3 text-xs space-y-2">
+          <div className="pointer-events-auto bg-white/95 border border-[#cbd5e1] rounded-xl shadow-md p-3.5 text-xs space-y-2">
             <div className="flex items-center justify-between gap-3">
-              <span className="font-mono-tabular font-semibold text-sm text-[#e9e7e0]">
+              <span className="font-mono-tabular font-bold text-sm text-[#0f172a]">
                 {selectedPallet.code}
               </span>
-              <span className="font-mono-tabular font-semibold text-[#ff7a29]">
+              <span className="font-mono-tabular font-bold text-[#0f766e]">
                 {selectedLoc || 'Ngoài sơ đồ'}
               </span>
               <button
                 type="button"
                 onClick={() => onSelectPallet(null, null)}
-                className="text-[#8b9098] hover:text-white"
+                className="text-[#64748b] hover:text-[#0f172a] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="text-[#c8ccd2] font-medium truncate">{selectedPallet.name}</div>
-            <div className="text-[#8b9098] font-mono-tabular">
+            <div className="text-[#334155] font-semibold truncate">{selectedPallet.name}</div>
+            <div className="text-[#64748b] font-mono-tabular">
               {selectedPallet.qty} {selectedPallet.unit} ·{' '}
               {(selectedPallet.qty * (selectedPallet.unitWeight || 0)).toLocaleString('vi-VN')} kg ·{' '}
-              <span className="text-[#ff7a29]">
+              <span className="text-[#0f766e] font-semibold">
                 Nhóm {abcResult.classMap.get(selectedPallet.id) || selectedPallet.abcClass || 'C'}
               </span>
             </div>
             {(selectedPallet.lotNumber || selectedPallet.lpnCode) && (
-              <div className="text-[11px] font-mono-tabular text-[#9aa0a8] space-y-0.5 pt-1 border-t border-[#262b32]">
+              <div className="text-[11px] font-mono-tabular text-[#64748b] space-y-0.5 pt-1.5 border-t border-[#e2e8f0]">
                 {selectedPallet.lotNumber && (
                   <div>
-                    Lô: <span className="text-[#e9e7e0]">{selectedPallet.lotNumber}</span>
+                    Lô: <span className="text-[#0f172a] font-medium">{selectedPallet.lotNumber}</span>
                   </div>
                 )}
                 {selectedPallet.lpnCode && (
                   <div>
-                    LPN: <span className="text-[#e9e7e0]">{selectedPallet.lpnCode}</span>
+                    LPN: <span className="text-[#0f172a] font-medium">{selectedPallet.lpnCode}</span>
                   </div>
                 )}
                 <div>
@@ -1728,10 +2118,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   <span
                     className={
                       palletStatus(selectedPallet).effectiveQc === 'available'
-                        ? 'text-[#7fae7a]'
+                        ? 'text-[#15803d] font-medium'
                         : palletStatus(selectedPallet).effectiveQc === 'quarantine'
-                        ? 'text-[#ff7a29]'
-                        : 'text-[#e07a7a]'
+                        ? 'text-[#b45309] font-medium'
+                        : 'text-[#b91c1c] font-medium'
                     }
                   >
                     {palletStatus(selectedPallet).effectiveQc === 'available'
@@ -1750,7 +2140,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   setInteractionMode('select');
                   setPickingDestinationFor(selectedPallet.id);
                 }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 bg-[#ff7a29] hover:bg-[#ff8f47] text-[#111417] font-medium px-2.5 py-1.5 text-[11px] whitespace-nowrap cursor-pointer"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1.5 rounded-lg text-[11px] whitespace-nowrap cursor-pointer transition-colors"
               >
                 <ArrowRightLeft className="w-3.5 h-3.5" />
                 Di chuyển 3D
@@ -1758,7 +2148,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenPalletDetail(selectedPallet.id)}
-                className="inline-flex items-center justify-center gap-1 bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#e9e7e0] px-2.5 py-1.5 text-[11px] whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors"
               >
                 <Eye className="w-3.5 h-3.5" />
                 Chi tiết
@@ -1768,26 +2158,26 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         )}
 
         {hoveredInfo && (
-          <div className="bg-[#14171a]/92 border border-[#2d333b] px-2.5 py-1.5 text-[11px] font-mono-tabular text-[#c8ccd2]">
-            <span className="text-[#ff7a29] font-semibold">{hoveredInfo.label}</span>
+          <div className="bg-white/95 border border-[#cbd5e1] rounded-lg shadow-xs px-2.5 py-1.5 text-[11px] font-mono-tabular text-[#334155]">
+            <span className="text-[#0f766e] font-semibold">{hoveredInfo.label}</span>
             {hoveredInfo.palletCode ? (
               <span>
                 {' '}
                 · {hoveredInfo.palletCode} — {hoveredInfo.palletName}
               </span>
             ) : (
-              <span className="text-[#8b9098]"> · Ô trống</span>
+              <span className="text-[#64748b]"> · Ô trống</span>
             )}
           </div>
         )}
       </div>
 
-      {/* Collapsible Bottom Control Dock (Zero Viewport Occlusion, no backdrop-filter) */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-[min(920px,95%)] flex flex-col items-center pointer-events-none">
+      {/* Collapsible Bottom Control Dock */}
+      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-[min(940px,95%)] flex flex-col items-center pointer-events-none">
         <button
           type="button"
           onClick={() => setDockCollapsed((v) => !v)}
-          className="pointer-events-auto inline-flex items-center gap-1.5 bg-[#181c20]/95 border border-b-0 border-[#33383e] px-3 py-1 text-[11px] text-[#9aa0a8] hover:text-white cursor-pointer"
+          className="pointer-events-auto inline-flex items-center gap-1.5 bg-white/95 border border-b-0 border-[#cbd5e1] rounded-t-lg px-3 py-1 text-[11px] font-medium text-[#64748b] hover:text-[#0f172a] cursor-pointer"
         >
           {dockCollapsed ? (
             <>
@@ -1803,19 +2193,19 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         </button>
 
         {!dockCollapsed && (
-          <div className="pointer-events-auto w-full bg-[#161a1e]/95 border border-[#33383e] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="pointer-events-auto w-full bg-white/95 border border-[#cbd5e1] rounded-xl shadow-md px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
             {/* Interaction Mode Switcher */}
-            <div className="flex items-center gap-1 bg-[#101316] p-1 border border-[#2a2f36]">
+            <div className="flex items-center gap-1 bg-[#f1f5f9] p-1 rounded-lg border border-[#e2e8f0]">
               <button
                 type="button"
                 onClick={() => {
                   setInteractionMode('select');
                   setSimPlaying(false);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   interactionMode === 'select'
-                    ? 'bg-[#ff7a29] text-[#111417] font-semibold'
-                    : 'text-[#9aa0a8] hover:text-white'
+                    ? 'bg-[#0f766e] text-white font-semibold'
+                    : 'text-[#475569] hover:text-[#0f172a]'
                 }`}
               >
                 <Move className="w-3.5 h-3.5" />
@@ -1828,10 +2218,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   setPickingDestinationFor(null);
                   setSimPlaying(false);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   interactionMode === 'drag'
-                    ? 'bg-[#ff7a29] text-[#111417] font-semibold'
-                    : 'text-[#9aa0a8] hover:text-white'
+                    ? 'bg-[#0f766e] text-white font-semibold'
+                    : 'text-[#475569] hover:text-[#0f172a]'
                 }`}
               >
                 <Hand className="w-3.5 h-3.5" />
@@ -1844,10 +2234,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   setPickingDestinationFor(null);
                   setSimPlaying(true);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   interactionMode === 'simulate'
-                    ? 'bg-[#ff7a29] text-[#111417] font-semibold'
-                    : 'text-[#9aa0a8] hover:text-white'
+                    ? 'bg-[#0f766e] text-white font-semibold'
+                    : 'text-[#475569] hover:text-[#0f172a]'
                 }`}
               >
                 <Truck className="w-3.5 h-3.5" />
@@ -1857,53 +2247,78 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
 
             {/* Drag tier selector when in Drag 3D mode */}
             {interactionMode === 'drag' && dragLevelOffset !== null && (
-              <div className="flex items-center gap-1 text-[11px] font-mono-tabular text-[#22d3ee]">
+              <div className="flex items-center gap-1 text-[11px] font-mono-tabular font-semibold text-[#0284c7]">
                 <span>Tầng đang kéo: T{dragLevelOffset + 1}</span>
               </div>
             )}
 
-            {/* Motion & Forklift Actions */}
-            <div className="flex items-center gap-1.5">
+            {/* Motion & Inbound/Outbound Truck + Forklift Actions */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onQuickInbound3D}
+                className="inline-flex items-center gap-1.5 bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="Xe tải chở pallet mới tới bãi và xe nâng 3D tự động nhập vào vị trí tối ưu"
+              >
+                <PackagePlus className="w-3.5 h-3.5" />
+                Nhập hàng
+              </button>
+
+              <button
+                type="button"
+                onClick={onQuickOutbound3D}
+                className="inline-flex items-center gap-1.5 bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="Xe nâng 3D tự tới vị trí lấy pallet theo đúng nguyên tắc FIFO/LIFO/FEFO bỏ lên xe tải xuất hàng"
+              >
+                <PackageMinus className="w-3.5 h-3.5" />
+                Xuất hàng
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSimPlaying(false);
+                  setPickingDestinationFor(null);
+                  engineRef.current?.resetAnimations();
+                  onClearRacks3D();
+                }}
+                className="inline-flex items-center gap-1.5 bg-[#fef2f2] hover:bg-[#fee2e2] border border-[#fecaca] text-[#b91c1c] font-semibold px-3 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                title="Xóa sạch toàn bộ các cục hàng đang xếp trên kệ 3D trong khu vực này"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Clear kệ
+              </button>
+
               <button
                 type="button"
                 onClick={() => setSimPlaying((p) => !p)}
-                className="inline-flex items-center gap-1.5 bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#e9e7e0] px-2.5 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] font-medium px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                 title="Chạy hoặc tạm dừng xe nâng tự động luân chuyển pallet"
               >
-                {simPlaying ? <Pause className="w-3.5 h-3.5 text-[#ff7a29]" /> : <Play className="w-3.5 h-3.5 text-[#ff7a29]" />}
-                {simPlaying ? 'Tạm dừng' : 'Chạy tự động'}
+                {simPlaying ? <Pause className="w-3.5 h-3.5 text-[#0f766e]" /> : <Play className="w-3.5 h-3.5 text-[#0f766e]" />}
+                {simPlaying ? 'Tạm dừng' : 'Tự chạy'}
               </button>
 
               <button
                 type="button"
                 onClick={triggerDemoRelocate}
-                className="inline-flex items-center gap-1 bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#e9e7e0] px-2.5 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] font-medium px-2.5 py-1.5 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                 title="Di chuyển một pallet sang ô trống bằng xe nâng 3D"
               >
                 <ArrowRightLeft className="w-3.5 h-3.5" />
                 Đổi ô 3D
               </button>
 
-              <button
-                type="button"
-                onClick={triggerSampleOutbound}
-                className="inline-flex items-center gap-1 bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#e9e7e0] px-2.5 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
-                title="Mô phỏng xe nâng xuất pallet ra bãi xuất hàng"
-              >
-                <Truck className="w-3.5 h-3.5" />
-                Xuất bãi 3D
-              </button>
-
-              <div className="flex items-center border border-[#33383e] bg-[#101316]">
+              <div className="flex items-center border border-[#cbd5e1] rounded-lg bg-[#f8fafc] overflow-hidden">
                 {([1, 2, 4] as const).map((sp) => (
                   <button
                     key={sp}
                     type="button"
                     onClick={() => setSimSpeed(sp)}
-                    className={`px-2 py-1 text-[11px] font-mono-tabular cursor-pointer ${
+                    className={`px-2 py-1 text-[11px] font-mono-tabular cursor-pointer transition-colors ${
                       simSpeed === sp
-                        ? 'bg-[#2a3038] text-[#ff7a29] font-semibold'
-                        : 'text-[#8b9098] hover:text-white'
+                        ? 'bg-[#0f766e] text-white font-semibold'
+                        : 'text-[#64748b] hover:text-[#0f172a]'
                     }`}
                   >
                     {sp}x
@@ -1921,10 +2336,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                     m === 'lotStatus' ? 'abc' : m === 'abc' ? 'level' : 'lotStatus'
                   )
                 }
-                className={`inline-flex items-center gap-1 px-2 py-1 text-xs border whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   colorViewMode !== 'level'
-                    ? 'bg-[#22262b] border-[#ff7a29] text-[#e9e7e0]'
-                    : 'bg-[#101316] border-[#33383e] text-[#9aa0a8]'
+                    ? 'bg-[#f0fdfa] border-[#0f766e] text-[#0f766e] font-medium'
+                    : 'bg-[#f8fafc] border-[#cbd5e1] text-[#475569]'
                 }`}
                 title="Đổi chế độ màu: Trạng thái lô / Nhóm ABC (80/20) / Theo tầng"
               >
@@ -1937,10 +2352,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               <button
                 type="button"
                 onClick={() => setShowRacks((v) => !v)}
-                className={`inline-flex items-center gap-1 px-2 py-1 text-xs border whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   showRacks
-                    ? 'bg-[#22262b] border-[#4d8fb5] text-[#e9e7e0]'
-                    : 'bg-[#101316] border-[#33383e] text-[#8b9098]'
+                    ? 'bg-[#eff6ff] border-[#0284c7] text-[#0369a1] font-medium'
+                    : 'bg-[#f8fafc] border-[#cbd5e1] text-[#64748b]'
                 }`}
                 title="Bật/tắt khung kệ thép"
               >
@@ -1950,7 +2365,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               <button
                 type="button"
                 onClick={() => engineRef.current?.applyPreset('overview')}
-                className="inline-flex items-center gap-1 bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#c8ccd2] px-2 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" />
                 Tổng quan
@@ -1958,21 +2373,21 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               <button
                 type="button"
                 onClick={() => engineRef.current?.applyPreset('top')}
-                className="bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#c8ccd2] px-2 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+                className="bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Từ trên
               </button>
               <button
                 type="button"
                 onClick={() => engineRef.current?.applyPreset('aisle')}
-                className="bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#c8ccd2] px-2 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+                className="bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Lối đi
               </button>
               <button
                 type="button"
                 onClick={() => engineRef.current?.applyPreset('dock')}
-                className="bg-[#22262b] hover:bg-[#2c3138] border border-[#33383e] text-[#c8ccd2] px-2 py-1 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+                className="bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Bãi xuất
               </button>

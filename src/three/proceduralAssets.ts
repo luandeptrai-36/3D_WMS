@@ -10,20 +10,20 @@ export function createConcreteFloorTexture(maxAnisotropy = 4): THREE.CanvasTextu
   cvs.height = size;
   const ctx = cvs.getContext('2d')!;
 
-  ctx.fillStyle = '#1c2026';
+  ctx.fillStyle = '#cbd5e1';
   ctx.fillRect(0, 0, size, size);
 
-  // Subtle concrete grain
+  // Subtle architectural concrete grain
   for (let i = 0; i < 3600; i++) {
     const x = (i * 73) % size;
     const y = (i * 137) % size;
-    const v = 26 + ((i * 19) % 14);
-    ctx.fillStyle = `rgb(${v},${v + 3},${v + 7})`;
+    const v = 192 + ((i * 19) % 20);
+    ctx.fillStyle = `rgb(${v},${v + 4},${v + 9})`;
     ctx.fillRect(x, y, 2, 2);
   }
 
   // Expansion joint lines
-  ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.08)';
   ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, size - 2, size - 2);
   ctx.beginPath();
@@ -110,24 +110,24 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
 /**
  * Generates a floating crisp label sprite for pallet codes or rack locations.
  */
-export function createLabelSprite(text: string, accentColor = '#ff7a29'): THREE.Sprite {
+export function createLabelSprite(text: string, accentColor = '#0f766e'): THREE.Sprite {
   const cvs = document.createElement('canvas');
   const ctx = cvs.getContext('2d')!;
   const fontSize = 42;
-  ctx.font = `600 ${fontSize}px "JetBrains Mono", monospace`;
+  ctx.font = `600 ${fontSize}px "IBM Plex Mono", monospace`;
   const w = Math.ceil(ctx.measureText(text).width + 32);
   const h = Math.ceil(fontSize * 1.48);
   cvs.width = w;
   cvs.height = h;
 
-  ctx.font = `600 ${fontSize}px "JetBrains Mono", monospace`;
-  ctx.fillStyle = 'rgba(14, 17, 21, 0.88)';
+  ctx.font = `600 ${fontSize}px "IBM Plex Mono", monospace`;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
   ctx.fillRect(0, 0, w, h);
   ctx.strokeStyle = accentColor;
   ctx.lineWidth = 4;
   ctx.strokeRect(2, 2, w - 4, h - 4);
 
-  ctx.fillStyle = '#f5f4f0';
+  ctx.fillStyle = '#0f172a';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, 16, h / 2 + 1);
 
@@ -386,3 +386,203 @@ export function createCompositePalletMesh(
 
   return group;
 }
+
+export interface CargoTruckRig {
+  root: THREE.Group;
+  cargoAnchor: THREE.Group;
+  beacon: THREE.Mesh;
+  wheels: THREE.Mesh[];
+}
+
+/**
+ * Builds a composite multi-part 3D flatbed cargo truck grounded at y = 0.
+ * Forward (cab) direction is +X; rear open cargo bed is at -X (cargoAnchor at local x = -1.95, y = 0.78).
+ */
+export function createCargoTruckModel(shadowTex: THREE.CanvasTexture): CargoTruckRig {
+  const root = new THREE.Group();
+
+  const cabMat = new THREE.MeshStandardMaterial({
+    color: 0x2b4c6b,
+    roughness: 0.36,
+    metalness: 0.48,
+  });
+  const chassisMat = new THREE.MeshStandardMaterial({
+    color: 0x1e2329,
+    roughness: 0.72,
+    metalness: 0.35,
+  });
+  const bedMat = new THREE.MeshStandardMaterial({
+    color: 0x3b424c,
+    roughness: 0.68,
+    metalness: 0.22,
+  });
+  const railMat = new THREE.MeshStandardMaterial({
+    color: 0xd96822,
+    roughness: 0.45,
+    metalness: 0.35,
+  });
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0x182530,
+    roughness: 0.12,
+    metalness: 0.35,
+  });
+  const chromeMat = new THREE.MeshStandardMaterial({
+    color: 0xc2c8d0,
+    roughness: 0.25,
+    metalness: 0.85,
+  });
+  const tireMat = new THREE.MeshStandardMaterial({
+    color: 0x13161a,
+    roughness: 0.9,
+    metalness: 0.05,
+  });
+  const headLightMat = new THREE.MeshStandardMaterial({
+    color: 0xfff3d1,
+    emissive: 0xffe4a0,
+    emissiveIntensity: 0.65,
+    roughness: 0.2,
+  });
+  const tailLightMat = new THREE.MeshStandardMaterial({
+    color: 0xc94f4f,
+    emissive: 0xb93838,
+    emissiveIntensity: 0.55,
+    roughness: 0.25,
+  });
+  const beaconMat = new THREE.MeshStandardMaterial({
+    color: 0xf59e0b,
+    emissive: 0xff7a00,
+    emissiveIntensity: 0.85,
+    roughness: 0.2,
+  });
+
+  // Soft grounded contact shadow
+  const shadowPlane = new THREE.Mesh(
+    new THREE.PlaneGeometry(5.6, 2.5),
+    new THREE.MeshBasicMaterial({
+      map: shadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.55,
+    })
+  );
+  shadowPlane.rotation.x = -Math.PI / 2;
+  shadowPlane.position.set(-0.2, 0.015, 0);
+  root.add(shadowPlane);
+
+  // 1. Ladder chassis frame
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(4.85, 0.22, 1.45), chassisMat);
+  frame.position.set(-0.15, 0.52, 0);
+  frame.castShadow = true;
+  root.add(frame);
+
+  // 2. Fuel tank & side step
+  const tank = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.18, 0.85, 12),
+    chromeMat
+  );
+  tank.rotation.z = Math.PI / 2;
+  tank.position.set(0.25, 0.42, 0.82);
+  root.add(tank);
+
+  // 3. Forward Cab body (+X)
+  const cabBody = new THREE.Mesh(new THREE.BoxGeometry(1.55, 1.42, 1.98), cabMat);
+  cabBody.position.set(1.55, 1.32, 0);
+  cabBody.castShadow = true;
+  cabBody.receiveShadow = true;
+  root.add(cabBody);
+
+  const cabNose = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.78, 1.96), cabMat);
+  cabNose.position.set(2.38, 1.0, 0);
+  cabNose.castShadow = true;
+  root.add(cabNose);
+
+  // Windshield & side windows
+  const windshield = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.62, 1.76), glassMat);
+  windshield.position.set(2.34, 1.62, 0);
+  windshield.rotation.z = -0.14;
+  root.add(windshield);
+
+  const sideWinGeo = new THREE.BoxGeometry(0.82, 0.52, 2.02);
+  const sideWin = new THREE.Mesh(sideWinGeo, glassMat);
+  sideWin.position.set(1.62, 1.62, 0);
+  root.add(sideWin);
+
+  // Grille, bumper & headlights
+  const grille = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.44, 1.32), chromeMat);
+  grille.position.set(2.6, 0.96, 0);
+  root.add(grille);
+
+  const frontBumper = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 2.08), chassisMat);
+  frontBumper.position.set(2.56, 0.52, 0);
+  root.add(frontBumper);
+
+  for (const zSign of [-1, 1]) {
+    const hl = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.14, 0.26), headLightMat);
+    hl.position.set(2.6, 0.78, zSign * 0.78);
+    root.add(hl);
+
+    // Side mirrors
+    const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.28, 0.14), chassisMat);
+    mirror.position.set(2.1, 1.56, zSign * 1.1);
+    root.add(mirror);
+  }
+
+  // Roof beacon
+  const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 0.14, 12), beaconMat);
+  beacon.position.set(1.5, 2.1, 0);
+  root.add(beacon);
+
+  // 4. Flatbed cargo deck (-X) with low industrial side rails & headboard
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(3.25, 0.16, 2.08), bedMat);
+  deck.position.set(-1.05, 0.7, 0);
+  deck.castShadow = true;
+  deck.receiveShadow = true;
+  root.add(deck);
+
+  const headboard = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.05, 2.04), railMat);
+  headboard.position.set(0.54, 1.28, 0);
+  headboard.castShadow = true;
+  root.add(headboard);
+
+  for (const zSign of [-1, 1]) {
+    const sideRail = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.22, 0.08), railMat);
+    sideRail.position.set(-1.05, 0.89, zSign * 1.0);
+    root.add(sideRail);
+
+    const tl = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.14, 0.24), tailLightMat);
+    tl.position.set(-2.68, 0.56, zSign * 0.76);
+    root.add(tl);
+  }
+
+  // Rear bumper / dock stop
+  const rearBumper = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.18, 2.02), chassisMat);
+  rearBumper.position.set(-2.64, 0.44, 0);
+  root.add(rearBumper);
+
+  // 5. Six heavy-duty wheels + metallic rims (grounded flush at y = 0)
+  const wheels: THREE.Mesh[] = [];
+  const wheelRadius = 0.36;
+  const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 0.24, 16);
+  const rimGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.25, 12);
+  const wheelXCoords = [1.62, -0.78, -1.88];
+  for (const wx of wheelXCoords) {
+    for (const zSign of [-1, 1]) {
+      const w = new THREE.Mesh(wheelGeo, tireMat);
+      w.rotation.x = Math.PI / 2;
+      w.position.set(wx, wheelRadius, zSign * 0.92);
+      w.castShadow = true;
+      const rim = new THREE.Mesh(rimGeo, chromeMat);
+      w.add(rim);
+      root.add(w);
+      wheels.push(w);
+    }
+  }
+
+  // 6. Cargo anchor on rear of flatbed (y = 0.78 sits flush on deck top 0.7 + 0.08)
+  const cargoAnchor = new THREE.Group();
+  cargoAnchor.position.set(-1.95, 0.78, 0);
+  root.add(cargoAnchor);
+
+  return { root, cargoAnchor, beacon, wheels };
+}
+

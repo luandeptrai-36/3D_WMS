@@ -2,15 +2,15 @@
 
 @layer base {
   :root {
-    --font-display: 'Barlow Condensed', sans-serif;
-    --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
-    --font-mono: 'JetBrains Mono', monospace;
+    --font-display: 'Be Vietnam Pro', system-ui, sans-serif;
+    --font-sans: 'IBM Plex Sans', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', monospace;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: #111417;
-    color: #e9e7e0;
+    background-color: #f1f5f9;
+    color: #0f172a;
   }
 }
 
@@ -23,18 +23,18 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom sleek dark scrollbar */
+/* Custom sleek light scrollbar */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: #14171a;
+  background: #e2e8f0;
 }
 ::-webkit-scrollbar-thumb {
-  background: #33383e;
-  border-radius: 3px;
+  background: #94a3b8;
+  border-radius: 4px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #4a5058;
+  background: #64748b;
 }

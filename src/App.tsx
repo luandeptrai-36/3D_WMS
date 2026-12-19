@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AbcClass,
   AsnRecord,
   CycleCountTask,
   IoRecord,
   MovementLogEntry,
   PalletMoveCommand,
   PalletRecord,
+  StorageType,
   WarehouseParams,
   WarehouseZoneId,
 } from './types/warehouse';
@@ -18,11 +20,17 @@ import {
   createInitialAsnsForZone,
   createInitialCycleCountsForZone,
   createInitialPalletsForZone,
+  deriveProductGroup,
+  fmtDate,
+  generateStandardLotCode,
   locLabel,
+  nextLotSequenceForDay,
   nowLocalISO,
   palletStatus,
   resolveSlotAssignments,
   slotIndexToRCL,
+  suggestFefoFifoAllocation,
+  suggestPutAwaySlot,
   todayISO,
 } from './utils/warehouseMath';
 import { WarehouseSidebar } from './components/WarehouseSidebar';
@@ -56,15 +64,59 @@ function createDefaultZoneStore(zoneId: WarehouseZoneId): ZoneStore {
   };
 }
 
+function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneStore {
+  if (!store || !Array.isArray(store.pallets)) {
+    return createDefaultZoneStore(zoneId);
+  }
+  const today = todayISO();
+  const hasLegacySkewedSeed = store.pallets.some(
+    (p) =>
+      (p.id === 'p1' || p.id === 'mat_p1' || p.id === 'cold_p1') &&
+      typeof p.createdAtMs !== 'number' &&
+      !!p.dateIn &&
+      p.dateIn > today
+  );
+  if (hasLegacySkewedSeed) {
+    return {
+      ...store,
+      pallets: createInitialPalletsForZone(zoneId),
+    };
+  }
+  const normalizedPallets = store.pallets.map((p, idx) => {
+    if (typeof p.createdAtMs === 'number' && Number.isFinite(p.createdAtMs)) {
+      return p;
+    }
+    const baseMs = p.dateIn ? Date.parse(`${p.dateIn}T08:00:00`) : Date.now();
+    const codeMatch = p.code.match(/(\d+)/);
+    const seq = codeMatch ? parseInt(codeMatch[1], 10) : idx + 1;
+    return {
+      ...p,
+      createdAtMs: (Number.isFinite(baseMs) ? baseMs : Date.now()) + seq * 1000 + idx,
+    };
+  });
+  const normalizedAsns = Array.isArray(store.asns)
+    ? store.asns.map((a) =>
+        a.qcInspector === 'Trần Thị Mai (QC)' || a.qcInspector === 'Lê Minh Khôi (QC)'
+          ? { ...a, qcInspector: '' }
+          : a
+      )
+    : createInitialAsnsForZone(zoneId);
+  return {
+    ...store,
+    pallets: normalizedPallets,
+    asns: normalizedAsns,
+  };
+}
+
 function loadAllZones(): Record<WarehouseZoneId, ZoneStore> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_V2);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<Record<WarehouseZoneId, ZoneStore>>;
       return {
-        normal: parsed.normal || createDefaultZoneStore('normal'),
-        material: parsed.material || createDefaultZoneStore('material'),
-        cold: parsed.cold || createDefaultZoneStore('cold'),
+        normal: normalizeZoneStore('normal', parsed.normal),
+        material: normalizeZoneStore('material', parsed.material),
+        cold: normalizeZoneStore('cold', parsed.cold),
       };
     }
   } catch {
@@ -84,6 +136,10 @@ export default function App() {
 
   const [highlightedSlot, setHighlightedSlot] = useState<number | null>(null);
   const [highlightedLabel, setHighlightedLabel] = useState<string | null>(null);
+  const [focusSlotRequest, setFocusSlotRequest] = useState<{
+    slotIndex: number;
+    nonce: number;
+  } | null>(null);
   const [selectedPalletId, setSelectedPalletId] = useState<string | null>(null);
   const [moveQueue, setMoveQueue] = useState<PalletMoveCommand[]>([]);
 
@@ -168,6 +224,7 @@ export default function App() {
     setZoneId(nextZone);
     setHighlightedSlot(null);
     setHighlightedLabel(null);
+    setFocusSlotRequest(null);
     setSelectedPalletId(null);
     setMoveQueue([]);
     setDetailPalletId(null);
@@ -206,7 +263,7 @@ export default function App() {
       const nowStr = nowLocalISO().replace('T', ' ');
 
       const slotToLabel = (slotIdx: number | null) => {
-        if (slotIdx === null || layout.total <= 0) return 'Dock / Staging';
+        if (slotIdx === null || layout.total <= 0) return 'Bãi xe nhập / xuất';
         const { row, col, lvl } = slotIndexToRCL(slotIdx, layout);
         return locLabel(row, col, lvl);
       };
@@ -219,9 +276,9 @@ export default function App() {
             time: nowStr,
             action: 'OUTBOUND',
             fromLoc: slotToLabel(cmd.fromSlot),
-            toLoc: 'Cửa xuất (Outbound Dock)',
-            actor: 'Xe nâng 3D',
-            note: 'Xuất kho hoàn tất trên sơ đồ 3D',
+            toLoc: 'Xe tải xuất kho (3D)',
+            actor: 'Xe nâng 3D & Xe tải',
+            note: 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
           };
           return prev.map((p) =>
             p.id === cmd.palletId
@@ -248,10 +305,10 @@ export default function App() {
           id: `mv_${Date.now()}_m`,
           time: nowStr,
           action: cmd.kind === 'inbound' ? 'PUT_AWAY' : 'RELOCATE',
-          fromLoc: cmd.kind === 'inbound' ? 'Staging Area' : slotToLabel(cmd.fromSlot),
+          fromLoc: cmd.kind === 'inbound' ? 'Xe tải nhập kho (3D)' : slotToLabel(cmd.fromSlot),
           toLoc: slotToLabel(cmd.toSlot),
           actor: 'Xe nâng 3D',
-          note: cmd.kind === 'inbound' ? 'Nhập kệ hoàn tất trên sơ đồ 3D' : 'Điều chuyển vị trí kệ',
+          note: cmd.kind === 'inbound' ? 'Nhập hàng từ xe tải lên kệ 3D' : 'Điều chuyển vị trí kệ',
         };
 
         return prev.map((p) => {
@@ -377,20 +434,365 @@ export default function App() {
     [layout, pallets]
   );
 
+  const handleQuickInbound3D = useCallback(() => {
+    const used = new Set<number>(slotAssignments.values());
+    for (const q of moveQueue) {
+      if (typeof q.toSlot === 'number') used.add(q.toSlot);
+    }
+
+    const templatesByZone: Record<
+      WarehouseZoneId,
+      Array<{
+        name: string;
+        qty: number;
+        unit: string;
+        price: number;
+        unitWeight: number;
+        expiryMonths: number;
+        abcClass: AbcClass;
+        storageType: StorageType;
+      }>
+    > = {
+      normal: [
+        {
+          name: 'Nước ngọt Coca-Cola lon 330ml',
+          qty: 90,
+          unit: 'thùng',
+          price: 185000,
+          unitWeight: 8.5,
+          expiryMonths: 12,
+          abcClass: 'A',
+          storageType: 'normal',
+        },
+        {
+          name: 'Mì gói Hảo Hảo Tôm Chua Cay',
+          qty: 120,
+          unit: 'thùng',
+          price: 118000,
+          unitWeight: 3.2,
+          expiryMonths: 6,
+          abcClass: 'A',
+          storageType: 'fragile',
+        },
+        {
+          name: 'Dầu ăn Tường An Cooking Oil 2L',
+          qty: 65,
+          unit: 'thùng',
+          price: 460000,
+          unitWeight: 12,
+          expiryMonths: 18,
+          abcClass: 'B',
+          storageType: 'normal',
+        },
+        {
+          name: 'Khăn giấy hộp Pulppy Classic',
+          qty: 40,
+          unit: 'thùng',
+          price: 98000,
+          unitWeight: 4.5,
+          expiryMonths: 36,
+          abcClass: 'C',
+          storageType: 'normal',
+        },
+      ],
+      material: [
+        {
+          name: 'Hạt nhựa nguyên sinh PVC',
+          qty: 40,
+          unit: 'bao',
+          price: 680000,
+          unitWeight: 25,
+          expiryMonths: 36,
+          abcClass: 'A',
+          storageType: 'normal',
+        },
+        {
+          name: 'Thép cuộn cán nguội Hòa Phát',
+          qty: 12,
+          unit: 'cuộn',
+          price: 3850000,
+          unitWeight: 180,
+          expiryMonths: 48,
+          abcClass: 'A',
+          storageType: 'normal',
+        },
+        {
+          name: 'Gạch men ốp lát 60x60 Viglacera',
+          qty: 50,
+          unit: 'thùng',
+          price: 195000,
+          unitWeight: 22,
+          expiryMonths: 60,
+          abcClass: 'B',
+          storageType: 'fragile',
+        },
+        {
+          name: 'Xi măng PCB40 Hà Tiên',
+          qty: 40,
+          unit: 'bao',
+          price: 92000,
+          unitWeight: 50,
+          expiryMonths: 6,
+          abcClass: 'C',
+          storageType: 'normal',
+        },
+      ],
+      cold: [
+        {
+          name: 'Sữa tươi tiệt trùng TH True Milk',
+          qty: 80,
+          unit: 'thùng',
+          price: 320000,
+          unitWeight: 12,
+          expiryMonths: 6,
+          abcClass: 'A',
+          storageType: 'cold',
+        },
+        {
+          name: 'Cá hồi Phi lê Na Uy (-18°C)',
+          qty: 45,
+          unit: 'thùng',
+          price: 1650000,
+          unitWeight: 10,
+          expiryMonths: 12,
+          abcClass: 'A',
+          storageType: 'cold',
+        },
+        {
+          name: 'Bơ lạt Anchor New Zealand 5kg',
+          qty: 30,
+          unit: 'thùng',
+          price: 410000,
+          unitWeight: 5,
+          expiryMonths: 9,
+          abcClass: 'B',
+          storageType: 'cold',
+        },
+        {
+          name: 'Kem viên Vani hộp nhỏ',
+          qty: 24,
+          unit: 'thùng',
+          price: 110000,
+          unitWeight: 4,
+          expiryMonths: 18,
+          abcClass: 'C',
+          storageType: 'cold',
+        },
+      ],
+    };
+
+    const templates = templatesByZone[zoneId];
+    const tplIdx =
+      (pallets.length + moveQueue.filter((m) => m.kind === 'inbound').length) % templates.length;
+    const tpl = templates[tplIdx];
+
+    const targetSlot = suggestPutAwaySlot(
+      layout,
+      used,
+      tpl.storageType,
+      zoneMeta.rule,
+      tpl.abcClass
+    );
+    if (targetSlot === null) {
+      setArrangeNotice('Kho đã đầy công suất, hãy xuất bớt pallet trước khi nhập thêm.');
+      window.setTimeout(() => setArrangeNotice(null), 4000);
+      return;
+    }
+
+    const today = todayISO();
+    const expDateObj = new Date(today + 'T00:00:00');
+    expDateObj.setMonth(expDateObj.getMonth() + tpl.expiryMonths);
+    const expiryIso = expDateObj.toISOString().slice(0, 10);
+
+    const effGroup = deriveProductGroup(tpl.name);
+    const seq = nextLotSequenceForDay(pallets, effGroup, today);
+    const lotNumber = generateStandardLotCode(effGroup, today, seq);
+
+    const codePrefix = zoneId === 'material' ? 'VL' : zoneId === 'cold' ? 'KL' : 'PL';
+    let maxNum = 0;
+    let maxCreatedAtMs = 0;
+    for (const p of pallets) {
+      const m = p.code.match(/(\d+)$/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+      if (typeof p.createdAtMs === 'number' && p.createdAtMs > maxCreatedAtMs) {
+        maxCreatedAtMs = p.createdAtMs;
+      }
+    }
+    const nextNumStr = String(maxNum + 1).padStart(4, '0');
+    const code = `${codePrefix}-${nextNumStr}`;
+    const lpnCode = `LPN-${codePrefix}-${nextNumStr}`;
+    const createdAtMs = Math.max(Date.now(), maxCreatedAtMs + 1);
+
+    const newPal: PalletRecord = {
+      id: `pal_${createdAtMs}_${Math.random().toString(36).slice(2, 6)}`,
+      code,
+      createdAtMs,
+      productGroup: effGroup,
+      abcClass: tpl.abcClass,
+      lpnCode,
+      lotNumber,
+      mfgDate: today,
+      name: tpl.name,
+      dateIn: today,
+      dateOut: '',
+      qty: tpl.qty,
+      unit: tpl.unit,
+      price: tpl.price,
+      unitWeight: tpl.unitWeight,
+      expiry: expiryIso,
+      note: `Nhập tự động 3D theo nguyên tắc ${zoneMeta.rule} + ABC (Nhóm ${tpl.abcClass})`,
+      receiverName: 'Thủ kho 3D',
+      delivererName: 'Tài xế xe tải',
+      truckPlate: '51C-688.39',
+      company: 'Kho Vận 3D',
+      qcStatus: 'available',
+      storageType: tpl.storageType,
+      putAwayVerified: true,
+      slotIndex: targetSlot,
+      movementHistory: [],
+    };
+
+    setPallets((prev) => [...prev, newPal]);
+    enqueueMove({
+      kind: 'inbound',
+      palletId: newPal.id,
+      palletCode: newPal.code,
+      palletName: newPal.name,
+      fromSlot: null,
+      toSlot: targetSlot,
+    });
+    setSelectedPalletId(newPal.id);
+    const { row, col, lvl } = slotIndexToRCL(targetSlot, layout);
+    const locStr = locLabel(row, col, lvl);
+    setHighlightedSlot(targetSlot);
+    setHighlightedLabel(`${newPal.code} · ${locStr}`);
+    setArrangeNotice(
+      `Nhập hàng ${newPal.code} (${newPal.name}) theo ${zoneMeta.rule} + ABC → ${locStr}.`
+    );
+    window.setTimeout(() => setArrangeNotice(null), 4000);
+  }, [slotAssignments, moveQueue, zoneId, pallets, layout, zoneMeta.rule, setPallets, enqueueMove]);
+
+  const handleQuickOutbound3D = useCallback(() => {
+    const busyPalletIds = new Set(
+      moveQueue
+        .filter((m) => m.kind === 'outbound' || m.kind === 'inbound')
+        .map((m) => m.palletId)
+    );
+
+    // Strictly follow the zone's active rule (FIFO / LIFO / FEFO)
+    const prioritized = suggestFefoFifoAllocation(pallets, zoneMeta.rule);
+    const target = prioritized.find((p) => !busyPalletIds.has(p.id));
+
+    if (!target) {
+      const remainingBlocked = pallets.some(
+        (p) => !palletStatus(p).out && !busyPalletIds.has(p.id)
+      );
+      setArrangeNotice(
+        remainingBlocked
+          ? `Chỉ còn pallet đang biệt trữ/hết hạn QC, không thể xuất kho theo ${zoneMeta.rule}.`
+          : 'Không còn pallet khả dụng trong kho để xuất hàng.'
+      );
+      window.setTimeout(() => setArrangeNotice(null), 4000);
+      return;
+    }
+
+    const fromSlot = slotAssignments.get(target.id);
+    if (typeof fromSlot !== 'number') {
+      setArrangeNotice('Không tìm thấy vị trí kệ của pallet để xuất hàng.');
+      window.setTimeout(() => setArrangeNotice(null), 4000);
+      return;
+    }
+
+    setSelectedPalletId(target.id);
+    if (layout.total > 0) {
+      const { row, col, lvl } = slotIndexToRCL(fromSlot, layout);
+      const locStr = locLabel(row, col, lvl);
+      setHighlightedSlot(fromSlot);
+      setHighlightedLabel(`${target.code} · ${locStr}`);
+    }
+    const reason =
+      zoneMeta.rule === 'FEFO'
+        ? `HSD ${fmtDate(target.expiry)}`
+        : `Nhập ${fmtDate(target.dateIn)}`;
+    setArrangeNotice(`Xuất theo ${zoneMeta.rule}: ${target.code} (${reason}).`);
+    window.setTimeout(() => setArrangeNotice(null), 4000);
+
+    enqueueMove({
+      kind: 'outbound',
+      palletId: target.id,
+      palletCode: target.code,
+      palletName: target.name,
+      fromSlot,
+      toSlot: null,
+    });
+  }, [moveQueue, pallets, zoneMeta.rule, slotAssignments, layout, enqueueMove]);
+
+  const handleClearRacks3D = useCallback(() => {
+    const inStockCountBefore = pallets.filter((p) => !palletStatus(p).out).length;
+    setMoveQueue([]);
+    setSelectedPalletId(null);
+    setHighlightedSlot(null);
+    setHighlightedLabel(null);
+    setFocusSlotRequest(null);
+
+    if (inStockCountBefore === 0 && moveQueue.length === 0) {
+      setArrangeNotice(`Trên kệ ${zoneMeta.label} hiện không có kiện hàng nào.`);
+      window.setTimeout(() => setArrangeNotice(null), 3500);
+      return;
+    }
+
+    setPallets((prev) => prev.filter((p) => palletStatus(p).out));
+    setArrangeNotice(
+      `Đã xóa sạch ${inStockCountBefore} cục hàng trên kệ tại ${zoneMeta.label}.`
+    );
+    window.setTimeout(() => setArrangeNotice(null), 4000);
+  }, [pallets, moveQueue.length, zoneMeta.label, setPallets]);
+
   const handleAddPallets = (newPallets: PalletRecord[], animateInbound: boolean) => {
     const used = new Set(slotAssignments.values());
     const assignedNew: PalletRecord[] = [];
     const inboundCommands: Omit<PalletMoveCommand, 'id'>[] = [];
-    let cursor = 0;
+    let maxCreatedAtMs = pallets.reduce(
+      (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
+      0
+    );
 
-    for (const np of newPallets) {
+    newPallets.forEach((np, idx) => {
+      const createdAtMs =
+        typeof np.createdAtMs === 'number'
+          ? np.createdAtMs
+          : Math.max(Date.now(), maxCreatedAtMs + 1) + idx;
+      if (createdAtMs > maxCreatedAtMs) maxCreatedAtMs = createdAtMs;
+
       if (palletStatus(np).out) {
-        assignedNew.push(np);
-        continue;
+        assignedNew.push({ ...np, createdAtMs });
+        return;
       }
-      while (used.has(cursor) && cursor < layout.total) cursor++;
-      const targetSlot = cursor < layout.total ? cursor : undefined;
-      if (targetSlot !== undefined) {
+
+      let targetSlot =
+        typeof np.slotIndex === 'number' &&
+        np.slotIndex >= 0 &&
+        np.slotIndex < layout.total &&
+        !used.has(np.slotIndex)
+          ? np.slotIndex
+          : suggestPutAwaySlot(
+              layout,
+              used,
+              np.storageType || zoneMeta.defaultStorageType,
+              zoneMeta.rule,
+              np.abcClass || 'B'
+            );
+
+      if (targetSlot === null) {
+        let cursor = 0;
+        while (used.has(cursor) && cursor < layout.total) cursor++;
+        targetSlot = cursor < layout.total ? cursor : null;
+      }
+
+      if (targetSlot !== null) {
         used.add(targetSlot);
         if (animateInbound) {
           inboundCommands.push({
@@ -403,8 +805,12 @@ export default function App() {
           });
         }
       }
-      assignedNew.push({ ...np, slotIndex: targetSlot });
-    }
+      assignedNew.push({
+        ...np,
+        createdAtMs,
+        slotIndex: targetSlot ?? undefined,
+      });
+    });
 
     setPallets((prev) => [...prev, ...assignedNew]);
     if (animateInbound && inboundCommands.length > 0) {
@@ -522,7 +928,7 @@ export default function App() {
                   id: `mv_${Date.now()}_pa`,
                   time: nowStr,
                   action: 'PUT_AWAY',
-                  fromLoc: 'Staging Area',
+                  fromLoc: 'Bãi xe nhập / xuất',
                   toLoc: targetLabel,
                   actor,
                   note: `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} + ABC)`,
@@ -608,6 +1014,7 @@ export default function App() {
       setSelectedPalletId(palletId);
       setHighlightedSlot(sIdx);
       setHighlightedLabel(`${pal.code} · ${locLabel(row, col, lvl)}`);
+      setFocusSlotRequest({ slotIndex: sIdx, nonce: Date.now() });
     }
   };
 
@@ -638,10 +1045,10 @@ export default function App() {
     : null;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#111417] text-[#e9e7e0]">
+    <div className="min-h-screen flex flex-col bg-[#f1f5f9] text-[#0f172a]">
       {/* Top Navigation Bar (Strict 3-Zone Contract) */}
-      <header className="h-14 px-5 bg-[#171b1f] border-b border-[#2d333b] flex items-center justify-between gap-8 shrink-0">
-        <span className="font-display text-xl font-bold tracking-wide text-[#e9e7e0] whitespace-nowrap shrink-0">
+      <header className="h-14 px-6 bg-white border-b border-[#dbe3ec] flex items-center justify-between gap-8 shrink-0">
+        <span className="font-display text-xl font-bold tracking-tight text-[#0f172a] whitespace-nowrap shrink-0">
           Kho Vận 3D
         </span>
 
@@ -651,8 +1058,8 @@ export default function App() {
             onClick={() => setActiveTab('warehouse')}
             className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'warehouse'
-                ? 'border-[#ff7a29] text-[#ff7a29]'
-                : 'border-transparent text-[#8b9098] hover:text-[#e9e7e0]'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
             }`}
           >
             Sơ đồ kho 3D
@@ -662,8 +1069,8 @@ export default function App() {
             onClick={() => setActiveTab('pallets')}
             className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'pallets'
-                ? 'border-[#ff7a29] text-[#ff7a29]'
-                : 'border-transparent text-[#8b9098] hover:text-[#e9e7e0]'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
             }`}
           >
             Quản lý Pallet
@@ -673,19 +1080,19 @@ export default function App() {
             onClick={() => setActiveTab('wms')}
             className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'wms'
-                ? 'border-[#ff7a29] text-[#ff7a29]'
-                : 'border-transparent text-[#8b9098] hover:text-[#e9e7e0]'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
             }`}
           >
-            Quy trình WMS (SOP-01)
+            Quy trình WMS
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('io')}
             className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'io'
-                ? 'border-[#ff7a29] text-[#ff7a29]'
-                : 'border-transparent text-[#8b9098] hover:text-[#e9e7e0]'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
             }`}
           >
             Nhập / Xuất kho &amp; Ký nhận
@@ -698,7 +1105,7 @@ export default function App() {
             onClick={() =>
               setActiveTab(activeTab === 'pallets' ? 'warehouse' : 'pallets')
             }
-            className="bg-[#ff7a29] hover:bg-[#ff8f47] text-[#111417] font-semibold px-4 py-2 text-xs whitespace-nowrap shrink-0 cursor-pointer"
+            className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-4 py-2 rounded-lg text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             {activeTab === 'pallets' ? 'Xem kho 3D' : '+ Thêm Pallet'}
           </button>
@@ -706,8 +1113,8 @@ export default function App() {
       </header>
 
       {/* 3 Primary Warehouse Zone Tabs: Kho thường (FIFO) · Kho vật liệu (LIFO) · Kho lạnh (FEFO) */}
-      <div className="bg-[#14171a] border-b border-[#2d333b] px-5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 overflow-x-auto">
+      <div className="bg-[#f8fafc] border-b border-[#dbe3ec] px-6 py-2 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 overflow-x-auto bg-[#e2e8f0]/70 p-1 rounded-lg">
           {ZONE_ORDER.map((zId) => {
             const meta = WAREHOUSE_ZONES[zId];
             const active = zoneId === zId;
@@ -717,16 +1124,16 @@ export default function App() {
                 key={zId}
                 type="button"
                 onClick={() => handleSwitchZone(zId)}
-                className={`px-4 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-2 ${
+                className={`px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-2 ${
                   active
-                    ? 'border-[#ff7a29] bg-[#1a1f24] text-[#e9e7e0]'
-                    : 'border-transparent text-[#8b9098] hover:text-[#e9e7e0]'
+                    ? 'bg-white text-[#0f172a] shadow-xs border border-[#dbe3ec]'
+                    : 'text-[#64748b] hover:text-[#0f172a]'
                 }`}
               >
                 <span className="font-semibold">{meta.label}</span>
                 <span
                   className={`font-mono-tabular text-[11px] ${
-                    active ? 'text-[#ff7a29]' : 'text-[#6c737d]'
+                    active ? 'text-[#0f766e] font-semibold' : 'text-[#64748b]'
                   }`}
                 >
                   {meta.rule} · {zCount}
@@ -736,9 +1143,9 @@ export default function App() {
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 py-1.5 text-[11px] font-mono-tabular text-[#8b9098]">
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono-tabular text-[#64748b]">
           <span>
-            Nguyên tắc: <b className="text-[#ff7a29]">{zoneMeta.ruleTitle}</b>
+            Nguyên tắc: <b className="text-[#0f766e]">{zoneMeta.ruleTitle}</b>
           </span>
           <span className="hidden md:inline">
             A: {abcResult.summary.A.count} ({abcResult.summary.A.valuePct.toFixed(0)}%) · B:{' '}
@@ -748,23 +1155,139 @@ export default function App() {
           <button
             type="button"
             onClick={handleAutoArrangeAbc}
-            className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] hover:border-[#ff7a29] text-[#e9e7e0] px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            className="bg-white hover:bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#0f766e] text-[#0f172a] px-3 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
           >
-            <Layers className="w-3 h-3 text-[#ff7a29]" />
+            <Layers className="w-3.5 h-3.5 text-[#0f766e]" />
             Sắp xếp {zoneMeta.rule} + ABC
           </button>
         </div>
       </div>
 
       {arrangeNotice && (
-        <div className="bg-[#1b241d] border-b border-[#5ca46c]/40 px-5 py-1.5 text-xs text-[#7fae7a]">
+        <div className="bg-[#ecfdf5] border-b border-[#a7f3d0] px-6 py-2 text-xs font-medium text-[#065f46]">
           {arrangeNotice}
         </div>
       )}
 
       {/* Main Content */}
       {activeTab === 'warehouse' && (
-        <div className="flex-1 flex flex-col lg:flex-row min-h-[calc(100vh-6rem)]">
+        <div className="flex-1 flex flex-col lg:flex-row gap-4 p-4 min-h-[calc(100vh-7rem)]">
+          <main className="flex-1 flex flex-col gap-4 min-w-0">
+            <div className="rounded-xl overflow-hidden border border-[#dbe3ec] bg-white shadow-xs">
+              <Warehouse3DViewport
+                zoneId={zoneId}
+                params={params}
+                layout={layout}
+                pallets={pallets}
+                slotAssignments={slotAssignments}
+                highlightedSlot={highlightedSlot}
+                highlightedLabel={highlightedLabel}
+                selectedPalletId={selectedPalletId}
+                moveQueue={moveQueue}
+                onCompleteMove={handleCompleteMove}
+                onSelectPallet={handleSelectPalletIn3D}
+                onEnqueueMove={enqueueMove}
+                onOpenPalletDetail={(id) => setDetailPalletId(id)}
+                onInstantRelocate={handleInstantRelocate}
+                onQuickInbound3D={handleQuickInbound3D}
+                onQuickOutbound3D={handleQuickOutbound3D}
+                onClearRacks3D={handleClearRacks3D}
+                focusSlotRequest={focusSlotRequest}
+              />
+            </div>
+
+            {/* Primary Capacity KPI Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl border border-[#dbe3ec] bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-medium text-[#64748b]">Số dãy kệ</div>
+                <div className="font-mono-tabular text-2xl font-semibold text-[#0f172a] mt-1">
+                  {layout.numRows}
+                </div>
+                <div className="text-[11px] text-[#64748b] mt-0.5">
+                  2 đầu dãy đơn, giữa dãy đôi
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#dbe3ec] bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-medium text-[#64748b]">Pallet / dãy kệ</div>
+                <div className="font-mono-tabular text-2xl font-semibold text-[#0f172a] mt-1">
+                  {layout.perRow}
+                </div>
+                <div className="text-[11px] text-[#64748b] mt-0.5">
+                  {layout.alongLength ? 'theo chiều dài L' : 'theo chiều rộng W'}
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#dbe3ec] bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-medium text-[#64748b]">Pallet theo chiều cao</div>
+                <div className="font-mono-tabular text-2xl font-semibold text-[#0f172a] mt-1">
+                  {layout.levels}
+                </div>
+                <div className="text-[11px] text-[#64748b] mt-0.5">số tầng chất cao</div>
+              </div>
+              <div className="rounded-xl border border-[#dbe3ec] bg-white p-4 shadow-xs">
+                <div className="text-[11px] font-medium text-[#64748b]">
+                  Tổng sức chứa ({zoneMeta.label})
+                </div>
+                <div className="font-mono-tabular text-2xl font-semibold text-[#0f766e] mt-1">
+                  {capacity.toLocaleString('vi-VN')}
+                </div>
+                <div className="font-mono-tabular text-[11px] text-[#64748b] mt-0.5">
+                  {layout.numRows} × {layout.perRow} × {layout.levels}
+                </div>
+              </div>
+            </div>
+
+            {/* Weight, Volume & Fill Ratio Card */}
+            <div className="rounded-xl border border-[#dbe3ec] bg-white p-4 shadow-xs space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pb-3 border-b border-[#eef2f6]">
+                <div>
+                  <div className="text-[11px] font-medium text-[#64748b]">
+                    Tổng khối lượng chứa được
+                  </div>
+                  <div className="font-mono-tabular text-lg font-semibold text-[#0f172a] mt-0.5">
+                    {totalCapWeight.toLocaleString('vi-VN')} kg
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-medium text-[#64748b]">
+                    Tổng thể tích hàng chứa được
+                  </div>
+                  <div className="font-mono-tabular text-lg font-semibold text-[#0f172a] mt-0.5">
+                    {totalCapVolume.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} m³
+                  </div>
+                </div>
+                <div className="sm:text-right">
+                  <div className="text-[11px] font-medium text-[#64748b]">
+                    Tỷ lệ lấp đầy kho thực tế ({zoneMeta.label})
+                  </div>
+                  <div className="font-mono-tabular text-lg font-semibold text-[#0f766e] mt-0.5">
+                    {capacity > 0
+                      ? `${fillRatio.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%`
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="w-full h-2.5 bg-[#e2e8f0] rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    fillRatio > 90
+                      ? 'bg-gradient-to-r from-[#d97706] to-[#dc2626]'
+                      : 'bg-gradient-to-r from-[#0284c7] to-[#0f766e]'
+                  }`}
+                  style={{ width: `${Math.min(100, fillRatio)}%` }}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tabular text-[#64748b]">
+                <span>
+                  {inStockCount.toLocaleString('vi-VN')} / {capacity.toLocaleString('vi-VN')} pallet
+                  đang lưu kho
+                </span>
+                <span>{rowSummary}</span>
+              </div>
+            </div>
+          </main>
+
           <WarehouseSidebar
             zoneId={zoneId}
             params={params}
@@ -776,114 +1299,13 @@ export default function App() {
               setHighlightedSlot(sIdx);
               setHighlightedLabel(lbl);
               setSelectedPalletId(palId);
+              if (sIdx !== null) {
+                setFocusSlotRequest({ slotIndex: sIdx, nonce: Date.now() });
+              }
             }}
             onRelocateByLocation={handleRelocateByLocation}
             onAutoArrangeAbc={handleAutoArrangeAbc}
           />
-
-          <main className="flex-1 flex flex-col min-w-0">
-            <Warehouse3DViewport
-              zoneId={zoneId}
-              params={params}
-              layout={layout}
-              pallets={pallets}
-              slotAssignments={slotAssignments}
-              highlightedSlot={highlightedSlot}
-              highlightedLabel={highlightedLabel}
-              selectedPalletId={selectedPalletId}
-              moveQueue={moveQueue}
-              onCompleteMove={handleCompleteMove}
-              onSelectPallet={handleSelectPalletIn3D}
-              onEnqueueMove={enqueueMove}
-              onOpenPalletDetail={(id) => setDetailPalletId(id)}
-              onInstantRelocate={handleInstantRelocate}
-            />
-
-            {/* Primary Capacity KPI Strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 border-t border-[#2d333b] bg-[#171b1f] divide-y sm:divide-y-0 sm:divide-x divide-[#2d333b]">
-              <div className="p-3.5">
-                <div className="text-[11px] text-[#8b9098]">Số dãy kệ</div>
-                <div className="font-mono-tabular text-2xl font-semibold text-[#e9e7e0] mt-1">
-                  {layout.numRows}
-                </div>
-                <div className="text-[11px] text-[#8b9098] mt-0.5">
-                  2 đầu dãy đơn, giữa dãy đôi
-                </div>
-              </div>
-              <div className="p-3.5">
-                <div className="text-[11px] text-[#8b9098]">Pallet / dãy kệ</div>
-                <div className="font-mono-tabular text-2xl font-semibold text-[#e9e7e0] mt-1">
-                  {layout.perRow}
-                </div>
-                <div className="text-[11px] text-[#8b9098] mt-0.5">
-                  {layout.alongLength ? 'theo chiều dài L' : 'theo chiều rộng W'}
-                </div>
-              </div>
-              <div className="p-3.5">
-                <div className="text-[11px] text-[#8b9098]">Pallet theo chiều cao</div>
-                <div className="font-mono-tabular text-2xl font-semibold text-[#e9e7e0] mt-1">
-                  {layout.levels}
-                </div>
-                <div className="text-[11px] text-[#8b9098] mt-0.5">số tầng chất cao</div>
-              </div>
-              <div className="p-3.5">
-                <div className="text-[11px] text-[#8b9098]">Tổng sức chứa ({zoneMeta.label})</div>
-                <div className="font-mono-tabular text-2xl font-semibold text-[#ff7a29] mt-1">
-                  {capacity.toLocaleString('vi-VN')}
-                </div>
-                <div className="font-mono-tabular text-[11px] text-[#8b9098] mt-0.5">
-                  {layout.numRows} × {layout.perRow} × {layout.levels}
-                </div>
-              </div>
-            </div>
-
-            {/* Weight & Volume Strip */}
-            <div className="grid grid-cols-2 border-t border-[#2d333b] bg-[#171b1f] divide-x divide-[#2d333b]">
-              <div className="p-3.5">
-                <div className="text-[11px] text-[#8b9098]">Tổng khối lượng chứa được</div>
-                <div className="font-mono-tabular text-xl font-semibold text-[#ff7a29] mt-1">
-                  {totalCapWeight.toLocaleString('vi-VN')} kg
-                </div>
-              </div>
-              <div className="p-3.5">
-                <div className="text-[11px] text-[#8b9098]">Tổng thể tích hàng chứa được</div>
-                <div className="font-mono-tabular text-xl font-semibold text-[#ff7a29] mt-1">
-                  {totalCapVolume.toLocaleString('vi-VN', { maximumFractionDigits: 1 })} m³
-                </div>
-              </div>
-            </div>
-
-            {/* Fill Ratio Bar & Formula */}
-            <div className="border-t border-[#2d333b] bg-[#14171a] px-4 py-3 space-y-2">
-              <div className="flex items-baseline justify-between">
-                <span className="text-xs font-medium text-[#ff7a29]">
-                  Tỷ lệ lấp đầy kho thực tế ({zoneMeta.label})
-                </span>
-                <span className="font-mono-tabular text-lg font-semibold text-[#ff7a29]">
-                  {capacity > 0
-                    ? `${fillRatio.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%`
-                    : '—'}
-                </span>
-              </div>
-              <div className="w-full h-2.5 bg-[#20252b] border border-[#2d333b] overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-300 ${
-                    fillRatio > 90
-                      ? 'bg-gradient-to-r from-[#e8b84b] to-[#c94f4f]'
-                      : 'bg-gradient-to-r from-[#4d8fb5] to-[#ff7a29]'
-                  }`}
-                  style={{ width: `${Math.min(100, fillRatio)}%` }}
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tabular text-[#8b9098]">
-                <span>
-                  {inStockCount.toLocaleString('vi-VN')} / {capacity.toLocaleString('vi-VN')} pallet
-                  đang lưu kho
-                </span>
-                <span>{rowSummary}</span>
-              </div>
-            </div>
-          </main>
         </div>
       )}
 

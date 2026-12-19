@@ -11,6 +11,7 @@ import {
 import {
   DOC_TYPES_CONFIG,
   WAREHOUSE_ZONES,
+  comparePalletsByRule,
   computeAbcClassification,
   daysBetween,
   deriveProductGroup,
@@ -32,9 +33,18 @@ import {
   Paperclip,
   Plus,
   RotateCcw,
+  ScanBarcode,
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  PRODUCT_CATEGORIES,
+  buildGs1128Payload,
+  defaultCategoryForZone,
+  generateSkuCode,
+  getCategoryLabel,
+} from '../utils/gs1Barcode';
+import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
 
 interface PalletManagerTabProps {
   zoneId: WarehouseZoneId;
@@ -66,6 +76,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
 
   const [editId, setEditId] = useState<string | null>(null);
   const [code, setCode] = useState('');
+  const [skuCode, setSkuCode] = useState('');
+  const [category, setCategory] = useState(() => defaultCategoryForZone(zoneId));
   const [productGroup, setProductGroup] = useState('');
   const [abcClass, setAbcClass] = useState<'' | AbcClass>('');
   const [lotNumber, setLotNumber] = useState('');
@@ -106,14 +118,68 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   useEffect(() => {
     setEditId(null);
     setStorageType(WAREHOUSE_ZONES[zoneId].defaultStorageType);
+    setCategory(defaultCategoryForZone(zoneId));
     setFormMsg(null);
   }, [zoneId]);
 
+  const existingSkus = useMemo(
+    () => pallets.map((p) => p.skuCode || '').filter(Boolean),
+    [pallets]
+  );
+
+  const gs1PreviewPayload = useMemo(
+    () =>
+      buildGs1128Payload({
+        skuCode: skuCode.trim() || generateSkuCode(category, name || 'SP', existingSkus),
+        categoryCode: category,
+        lotNumber:
+          lotNumber.trim() ||
+          generateStandardLotCode(
+            (productGroup.trim() || deriveProductGroup(name || category)).toUpperCase(),
+            mfgDate || dateIn || todayISO(),
+            1
+          ),
+        expiryDate: expiry,
+        itemName: name,
+      }),
+    [skuCode, category, name, existingSkus, lotNumber, productGroup, mfgDate, dateIn, expiry]
+  );
+
+  const handleAutoGenerateSku = (overrideCat?: string) => {
+    const cat = overrideCat || category;
+    const nextSku = generateSkuCode(cat, name || 'SP', existingSkus);
+    setSkuCode(nextSku);
+    if (!productGroup.trim()) {
+      setProductGroup(deriveProductGroup(name || cat));
+    }
+    return nextSku;
+  };
+
+  const handleGenerateGs1 = () => {
+    const effSku = skuCode.trim() || handleAutoGenerateSku();
+    if (!lotNumber.trim()) {
+      handleAutoGenerateLot();
+    }
+    setFormMsg({
+      text: `Đã sinh Barcode GS1-128 cho SKU ${effSku}: ${gs1PreviewPayload.hri}`,
+      kind: 'ok',
+    });
+  };
+
   const generateNextCode = (): string => {
-    let seq = pallets.length + 1;
+    const prefix = zoneId === 'material' ? 'VL-' : zoneId === 'cold' ? 'KL-' : 'PL-';
+    let maxNum = pallets.length;
+    for (const p of pallets) {
+      const m = p.code.match(/(\d+)$/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    let seq = maxNum + 1;
     let candidate = '';
     do {
-      candidate = 'PL-' + String(seq).padStart(4, '0');
+      candidate = prefix + String(seq).padStart(4, '0');
       seq++;
     } while (pallets.some((p) => p.code === candidate || p.parentBatch === candidate));
     return candidate;
@@ -130,6 +196,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   const resetForm = () => {
     setEditId(null);
     setCode('');
+    setSkuCode('');
+    setCategory(defaultCategoryForZone(zoneId));
     setProductGroup('');
     setAbcClass('');
     setLotNumber('');
@@ -207,6 +275,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   const startEdit = (p: PalletRecord) => {
     setEditId(p.id);
     setCode(p.code);
+    setSkuCode(p.skuCode || '');
+    setCategory(p.category || defaultCategoryForZone(zoneId));
     setProductGroup(p.productGroup || deriveProductGroup(p.name));
     setAbcClass(p.abcClass || '');
     setLotNumber(p.lotNumber || '');
@@ -255,7 +325,15 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     const effMfg = mfgDate || dateIn || todayISO();
     const lotSeq = nextLotSequenceForDay(pallets, effGroup, effMfg);
     const effectiveLot = lotNumber.trim() || generateStandardLotCode(effGroup, effMfg, lotSeq);
-    const baseLpn = lpnCode.trim() || `LPN-${baseCode.replace(/^PL-/, '')}`;
+    const effSku = skuCode.trim() || generateSkuCode(category, trimmedName, existingSkus);
+    const effGs1 = buildGs1128Payload({
+      skuCode: effSku,
+      categoryCode: category,
+      lotNumber: effectiveLot,
+      expiryDate: expiry,
+      itemName: trimmedName,
+    }).hri;
+    const baseLpn = lpnCode.trim() || `LPN-${baseCode}`;
     const totalQty = parseFloat(qty) || 0;
     const count = Math.max(1, parseInt(palletCount, 10) || 1);
     const parsedPrice = parseFloat(price) || 0;
@@ -280,6 +358,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       onUpdatePallet({
         ...existing,
         code: baseCode,
+        skuCode: effSku,
+        category,
+        gs1Barcode: effGs1,
         productGroup: effGroup,
         abcClass: abcClass || undefined,
         lotNumber: effectiveLot,
@@ -303,6 +384,12 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       return;
     }
 
+    const maxCreatedAtMs = pallets.reduce(
+      (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
+      0
+    );
+    const baseCreatedAtMs = Math.max(Date.now(), maxCreatedAtMs + 1);
+
     const created: PalletRecord[] = [];
     if (count > 1) {
       const qtyPerPallet = Math.floor(totalQty / count);
@@ -316,8 +403,12 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         const subQty = qtyPerPallet + (remainder > 0 ? 1 : 0);
         if (remainder > 0) remainder--;
         created.push({
-          id: `p_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+          id: `p_${baseCreatedAtMs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
           code: subCode,
+          createdAtMs: baseCreatedAtMs + i - 1,
+          skuCode: effSku,
+          category,
+          gs1Barcode: effGs1,
           lpnCode: `${baseLpn}-${i}`,
           productGroup: effGroup,
           abcClass: abcClass || undefined,
@@ -346,8 +437,12 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         return;
       }
       created.push({
-        id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: `p_${baseCreatedAtMs}_${Math.random().toString(36).slice(2, 6)}`,
         code: baseCode,
+        createdAtMs: baseCreatedAtMs,
+        skuCode: effSku,
+        category,
+        gs1Barcode: effGs1,
         lpnCode: baseLpn,
         productGroup: effGroup,
         abcClass: abcClass || undefined,
@@ -384,6 +479,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     if (!pallets.length) return;
     const headers = [
       'Mã pallet',
+      'Mã SKU',
+      'Phân loại',
+      'GS1-128 Barcode',
       'Mã LPN',
       'Mã lô (Lot)',
       'Nhóm ABC',
@@ -402,6 +500,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     ];
     const rows = pallets.map((p) => [
       p.code,
+      p.skuCode || '',
+      getCategoryLabel(p.category),
+      p.gs1Barcode || '',
       p.lpnCode || '',
       p.lotNumber || '',
       abcResult.classMap.get(p.id) || p.abcClass || '—',
@@ -447,13 +548,24 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
 
   const filteredList = pallets
     .slice()
-    .sort((a, b) => (b.dateIn || '').localeCompare(a.dateIn || ''))
+    .sort((a, b) => {
+      const outA = a.dateOut ? 1 : 0;
+      const outB = b.dateOut ? 1 : 0;
+      if (outA !== outB) return outA - outB;
+      if (outA === 1) {
+        return (b.dateOut || '').localeCompare(a.dateOut || '');
+      }
+      return comparePalletsByRule(a, b, zoneMeta.rule);
+    })
     .filter((p) => {
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
         const hit =
           p.code.toLowerCase().includes(q) ||
           p.name.toLowerCase().includes(q) ||
+          (p.skuCode && p.skuCode.toLowerCase().includes(q)) ||
+          (p.category && p.category.toLowerCase().includes(q)) ||
+          (p.gs1Barcode && p.gs1Barcode.toLowerCase().includes(q)) ||
           (p.lotNumber && p.lotNumber.toLowerCase().includes(q)) ||
           (p.lpnCode && p.lpnCode.toLowerCase().includes(q)) ||
           (p.parentBatch && p.parentBatch.toLowerCase().includes(q));
@@ -474,45 +586,45 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   return (
     <div className="max-w-[1440px] mx-auto px-5 py-6 space-y-6">
       <div>
-        <h2 className="font-display text-2xl font-semibold text-[#e9e7e0]">
+        <h2 className="font-display text-2xl font-semibold text-[#0f172a]">
           Quản lý Pallet &amp; Phân rã mã lô — {zoneMeta.label} ({zoneMeta.rule})
         </h2>
-        <p className="text-xs text-[#8b9098] mt-1">
-          Chuẩn mã lô: <span className="font-mono-tabular text-[#ff7a29]">NHÓM-YYMMDD-STT</span> (VD: PVC-261215-001) · Sắp xếp theo {zoneMeta.ruleTitle}.
+        <p className="text-xs text-[#64748b] mt-1">
+          Chuẩn mã lô: <span className="font-mono-tabular text-[#0f766e]">NHÓM-YYMMDD-STT</span> (VD: PVC-261215-001) · Sắp xếp theo {zoneMeta.ruleTitle}.
         </p>
       </div>
 
       {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 border border-[#2d333b] bg-[#171b1f] divide-y sm:divide-y-0 sm:divide-x divide-[#2d333b]">
+      <div className="grid grid-cols-2 sm:grid-cols-5 border border-[#dbe3ec] bg-white divide-y sm:divide-y-0 sm:divide-x divide-[#e2e8f0]">
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Tổng số pallet</div>
-          <div className="font-mono-tabular text-2xl font-semibold text-[#ff7a29] mt-1">
+          <div className="text-xs text-[#64748b]">Tổng số pallet</div>
+          <div className="font-mono-tabular text-2xl font-semibold text-[#0f766e] mt-1">
             {pallets.length}
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Đang tồn kho</div>
-          <div className="font-mono-tabular text-2xl font-semibold text-[#e9e7e0] mt-1">
+          <div className="text-xs text-[#64748b]">Đang tồn kho</div>
+          <div className="font-mono-tabular text-2xl font-semibold text-[#0f172a] mt-1">
             {totalIn}
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Tổng trọng lượng</div>
-          <div className="font-mono-tabular text-xl font-semibold text-[#e9e7e0] mt-1">
+          <div className="text-xs text-[#64748b]">Tổng trọng lượng</div>
+          <div className="font-mono-tabular text-xl font-semibold text-[#0f172a] mt-1">
             {totalWeight.toLocaleString('vi-VN')} kg
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Tổng giá trị</div>
-          <div className="font-mono-tabular text-xl font-semibold text-[#e9e7e0] mt-1">
+          <div className="text-xs text-[#64748b]">Tổng giá trị</div>
+          <div className="font-mono-tabular text-xl font-semibold text-[#0f172a] mt-1">
             {fmtVND(totalValue)}
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Sắp hết / Hết hạn</div>
+          <div className="text-xs text-[#64748b]">Sắp hết / Hết hạn</div>
           <div
             className={`font-mono-tabular text-2xl font-semibold mt-1 ${
-              totalExpiring + totalExpired > 0 ? 'text-[#e8b84b]' : 'text-[#7fae7a]'
+              totalExpiring + totalExpired > 0 ? 'text-[#b45309]' : 'text-[#15803d]'
             }`}
           >
             {totalExpiring} / {totalExpired}
@@ -521,18 +633,18 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       </div>
 
       {/* Create / Edit Form */}
-      <form onSubmit={handleSubmit} className="bg-[#171b1f] border border-[#2d333b] p-5 space-y-5">
+      <form onSubmit={handleSubmit} className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-5">
         <div className="flex items-center justify-between gap-4">
-          <h3 className="text-sm font-semibold text-[#ff7a29]">
+          <h3 className="text-sm font-semibold text-[#0f766e]">
             {editId ? `Chỉnh sửa Pallet (${code})` : 'Thêm / Nhập Pallet Mới'}
           </h3>
           {!editId && (
-            <label className="inline-flex items-center gap-2 text-xs text-[#c8ccd2] cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
               <input
                 type="checkbox"
                 checked={animateInboundOnAdd}
                 onChange={(e) => setAnimateInboundOnAdd(e.target.checked)}
-                className="accent-[#ff7a29]"
+                className="accent-[#0f766e]"
               />
               <span>Tự động chạy xe nâng nhập kho 3D khi xem sơ đồ</span>
             </label>
@@ -541,19 +653,19 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3.5">
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Mã pallet gốc</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Mã pallet gốc</label>
             <div className="flex gap-1">
               <input
                 type="text"
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
                 placeholder="VD: PL-0005"
-                className="flex-1 min-w-0 bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+                className="flex-1 min-w-0 bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
               />
               <button
                 type="button"
                 onClick={() => setCode(generateNextCode())}
-                className="bg-[#262b32] hover:bg-[#313740] border border-[#33383e] text-xs px-2.5 text-[#c8ccd2] whitespace-nowrap cursor-pointer"
+                className="bg-[#f1f5f9] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-xs px-2.5 text-[#334155] whitespace-nowrap cursor-pointer"
               >
                 Tự sinh
               </button>
@@ -561,156 +673,161 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           </div>
 
           <div className="sm:col-span-2">
-            <label className="block text-[11px] text-[#8b9098] mb-1">Tên mặt hàng</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Tên sản phẩm</label>
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="VD: Mì tôm Hảo Hảo"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Ngày vào kho</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Phân loại hàng hóa</label>
+            <select
+              value={category}
+              onChange={(e) => {
+                const nextCat = e.target.value;
+                setCategory(nextCat);
+                if (!editId) handleAutoGenerateSku(nextCat);
+              }}
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
+            >
+              {PRODUCT_CATEGORIES.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.code} — {c.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="block text-[11px] text-[#64748b] mb-1">Mã SKU</label>
+            <div className="flex gap-1">
+              <input
+                type="text"
+                value={skuCode}
+                onChange={(e) => setSkuCode(e.target.value.toUpperCase())}
+                placeholder="VD: TP-MTHH-001"
+                className="flex-1 min-w-0 bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
+              />
+              <button
+                type="button"
+                onClick={() => handleAutoGenerateSku()}
+                className="bg-[#f1f5f9] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-xs px-2.5 text-[#0f766e] whitespace-nowrap cursor-pointer"
+              >
+                Tạo SKU
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-[#64748b] mb-1">Ngày vào kho</label>
             <input
               type="date"
               value={dateIn}
               onChange={(e) => setDateIn(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Ngày ra kho</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Ngày ra kho</label>
             <input
               type="date"
               value={dateOut}
               onChange={(e) => setDateOut(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Tổng SL (Thùng/Kiện)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Tổng SL (Thùng/Kiện)</label>
             <input
               type="number"
               min={1}
               step={1}
               value={qty}
               onChange={(e) => setQty(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           {!editId && (
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Số pallet chia lô</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Số pallet chia lô</label>
               <input
                 type="number"
                 min={1}
                 step={1}
                 value={palletCount}
                 onChange={(e) => setPalletCount(e.target.value)}
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
               />
             </div>
           )}
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Đơn vị tính</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Đơn vị tính</label>
             <input
               type="text"
               value={unit}
               onChange={(e) => setUnit(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Đơn giá / 1 ĐVT (đ)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Đơn giá / 1 ĐVT (đ)</label>
             <input
               type="number"
               min={0}
               step={1000}
               value={price}
               onChange={(e) => setPrice(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Khối lượng / 1 ĐVT (kg)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Khối lượng / 1 ĐVT (kg)</label>
             <input
               type="number"
               min={0}
               step={0.1}
               value={unitWeight}
               onChange={(e) => setUnitWeight(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Ngày sản xuất (NSX)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Ngày sản xuất (NSX)</label>
             <input
               type="date"
               value={mfgDate}
               onChange={(e) => setMfgDate(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Hạn sử dụng (HSD)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Hạn sử dụng (HSD)</label>
             <input
               type="date"
               value={expiry}
               onChange={(e) => setExpiry(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Nhóm SP (Mã lô)</label>
-            <input
-              type="text"
-              value={productGroup}
-              onChange={(e) => setProductGroup(e.target.value.toUpperCase())}
-              placeholder="VD: PVC"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
-            />
-          </div>
-
-          <div className="sm:col-span-2">
-            <label className="block text-[11px] text-[#8b9098] mb-1">
-              Mã lô chuẩn (Mã SP + YYMMDD + STT)
-            </label>
-            <div className="flex gap-1">
-              <input
-                type="text"
-                value={lotNumber}
-                onChange={(e) => setLotNumber(e.target.value.toUpperCase())}
-                placeholder="VD: PVC-261215-001"
-                className="flex-1 min-w-0 bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
-              />
-              <button
-                type="button"
-                onClick={handleAutoGenerateLot}
-                className="bg-[#262b32] hover:bg-[#313740] border border-[#33383e] text-xs px-2.5 text-[#ff7a29] whitespace-nowrap cursor-pointer"
-                title="Tạo mã lô theo chuẩn Mã SP + YYMMDD + STT"
-              >
-                Sinh mã lô
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Phân nhóm ABC</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Phân nhóm ABC</label>
             <select
               value={abcClass}
               onChange={(e) => setAbcClass(e.target.value as '' | AbcClass)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             >
               <option value="">Tự động (Quy luật 80/20)</option>
               <option value="A">Nhóm A (70-80% giá trị · Gần cửa)</option>
@@ -720,22 +837,22 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Mã LPN (Tem kiện)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Mã LPN (Tem kiện)</label>
             <input
               type="text"
               value={lpnCode}
               onChange={(e) => setLpnCode(e.target.value)}
               placeholder="Tự sinh nếu để trống"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Trạng thái QC</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Trạng thái QC</label>
             <select
               value={qcStatus}
               onChange={(e) => setQcStatus(e.target.value as QcStatus)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             >
               <option value="available">Available (Đạt chuẩn)</option>
               <option value="quarantine">Quarantine (Biệt trữ QC)</option>
@@ -743,103 +860,113 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             </select>
           </div>
 
-          <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Điều kiện bảo quản</label>
-            <select
-              value={storageType}
-              onChange={(e) => setStorageType(e.target.value as StorageType)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
-            >
-              <option value="normal">Thường (Kho khô)</option>
-              <option value="cold">Kho lạnh / Mát</option>
-              <option value="fragile">Hàng dễ vỡ (Ưu tiên tầng 1)</option>
-            </select>
-          </div>
-
           <div className="sm:col-span-2">
-            <label className="block text-[11px] text-[#8b9098] mb-1">Ghi chú</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Ghi chú</label>
             <input
               type="text"
               value={note}
               onChange={(e) => setNote(e.target.value)}
               placeholder="Ghi chú tùy chọn"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             />
           </div>
         </div>
 
+        {/* Barcode GS1-128 Preview & Generator */}
+        <div className="bg-[#f8fafc] border border-[#dbe3ec] rounded-lg p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-[#0f766e]">
+              Barcode chuẩn GS1-128 (FNC1 + Code 128C/B + Mod-103)
+            </div>
+            <button
+              type="button"
+              onClick={handleGenerateGs1}
+              className="bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-3 py-1 rounded text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ScanBarcode className="w-3.5 h-3.5" />
+              Sinh Barcode GS1-128
+            </button>
+          </div>
+          <Gs1BarcodeSvg
+            payload={gs1PreviewPayload}
+            skuCode={skuCode || gs1PreviewPayload.segments.find((s) => s.ai === '241')?.value}
+            showBreakdown
+            showDownload
+          />
+        </div>
+
         {/* Giao nhận & Giấy tờ */}
-        <div className="pt-4 border-t border-[#2a2f36] space-y-4">
-          <div className="text-xs font-semibold text-[#ff7a29]">
+        <div className="pt-4 border-t border-[#e2e8f0] space-y-4">
+          <div className="text-xs font-semibold text-[#0f766e]">
             Thông tin giao nhận &amp; Giấy tờ đính kèm
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Người nhận</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Người nhận</label>
               <input
                 type="text"
                 value={receiverName}
                 onChange={(e) => setReceiverName(e.target.value)}
                 placeholder="Họ và tên"
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Người giao</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Người giao</label>
               <input
                 type="text"
                 value={delivererName}
                 onChange={(e) => setDelivererName(e.target.value)}
                 placeholder="Họ và tên"
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Biển số xe</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Biển số xe</label>
               <input
                 type="text"
                 value={truckPlate}
                 onChange={(e) => setTruckPlate(e.target.value)}
                 placeholder="VD: 51C-123.45"
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Công ty giao hàng</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Công ty giao hàng</label>
               <input
                 type="text"
                 value={company}
                 onChange={(e) => setCompany(e.target.value)}
                 placeholder="Đơn vị vận chuyển"
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Số CCCD</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Số CCCD</label>
               <input
                 type="text"
                 value={cccd}
                 onChange={(e) => setCccd(e.target.value)}
                 placeholder="12 số"
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Giấy xác nhận online</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Giấy xác nhận online</label>
               <input
                 type="text"
                 value={onlineConfirm}
                 onChange={(e) => setOnlineConfirm(e.target.value)}
                 placeholder="Mã / Link xác nhận"
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
               />
             </div>
           </div>
 
           {/* Chứng từ đính kèm từng loại */}
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-2">
+            <label className="block text-[11px] text-[#64748b] mb-2">
               Giấy tờ kèm theo &amp; Đính kèm tệp riêng từng loại
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5">
@@ -851,20 +978,20 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                     key={docType}
                     className={`border p-2.5 space-y-2 transition-colors ${
                       isChecked
-                        ? 'border-[#ff7a29] bg-[#1e2328]'
-                        : 'border-[#2d333b] bg-[#14171a]'
+                        ? 'border-[#0f766e] bg-[#f1f5f9]'
+                        : 'border-[#dbe3ec] bg-[#f8fafc]'
                     }`}
                   >
-                    <label className="flex items-center gap-2 text-xs text-[#e9e7e0] cursor-pointer">
+                    <label className="flex items-center gap-2 text-xs text-[#0f172a] cursor-pointer">
                       <input
                         type="checkbox"
                         checked={isChecked}
                         onChange={() => handleToggleDoc(docType)}
-                        className="accent-[#ff7a29]"
+                        className="accent-[#0f766e]"
                       />
                       <span className="truncate font-medium">{docType}</span>
                     </label>
-                    <label className="flex items-center justify-center gap-1.5 text-[11px] text-[#9aa0a8] hover:text-[#ff7a29] border border-dashed border-[#33383e] hover:border-[#ff7a29] py-1 px-2 cursor-pointer">
+                    <label className="flex items-center justify-center gap-1.5 text-[11px] text-[#475569] hover:text-[#0f766e] border border-dashed border-[#cbd5e1] hover:border-[#0f766e] py-1 px-2 cursor-pointer">
                       <Paperclip className="w-3 h-3" />
                       <span>Đính kèm tệp</span>
                       <input
@@ -876,7 +1003,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                       />
                     </label>
                     {files.length > 0 && (
-                      <div className="text-[10px] font-mono-tabular text-[#ff7a29]">
+                      <div className="text-[10px] font-mono-tabular text-[#0f766e]">
                         Đã đính kèm: {files.length} tệp
                       </div>
                     )}
@@ -888,23 +1015,23 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">Giấy tờ khác</label>
+              <label className="block text-[11px] text-[#64748b] mb-1">Giấy tờ khác</label>
               <input
                 type="text"
                 value={docOther}
                 onChange={(e) => setDocOther(e.target.value)}
                 placeholder="VD: Giấy ủy quyền nhận hàng..."
-                className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
               />
             </div>
 
             <div>
-              <label className="block text-[11px] text-[#8b9098] mb-1">
+              <label className="block text-[11px] text-[#64748b] mb-1">
                 Hình ảnh seal / chụp nguyên trạng pallet
               </label>
               <div className="flex flex-wrap items-center gap-3">
-                <label className="inline-flex items-center gap-1.5 bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] px-3 py-1.5 text-xs text-[#c8ccd2] cursor-pointer">
-                  <Plus className="w-3.5 h-3.5 text-[#ff7a29]" />
+                <label className="inline-flex items-center gap-1.5 bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] px-3 py-1.5 text-xs text-[#334155] cursor-pointer">
+                  <Plus className="w-3.5 h-3.5 text-[#0f766e]" />
                   <span>Chọn ảnh</span>
                   <input
                     type="file"
@@ -922,14 +1049,14 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                       alt={ph.name}
                       referrerPolicy="no-referrer"
                       onClick={() => onOpenImage(ph.dataUrl)}
-                      className="w-11 h-11 object-cover border border-[#33383e] cursor-pointer"
+                      className="w-11 h-11 object-cover border border-[#cbd5e1] cursor-pointer"
                     />
                     <button
                       type="button"
                       onClick={() =>
                         setSealPhotos((prev) => prev.filter((_, i) => i !== idx))
                       }
-                      className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#c94f4f] text-white flex items-center justify-center text-[10px] cursor-pointer"
+                      className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#dc2626] text-white flex items-center justify-center text-[10px] cursor-pointer"
                       aria-label="Xóa ảnh"
                     >
                       <X className="w-3 h-3" />
@@ -944,7 +1071,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <button
             type="submit"
-            className="bg-[#ff7a29] hover:bg-[#ff8f47] text-[#111417] font-semibold px-5 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-5 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             {editId ? 'Lưu cập nhật Pallet' : 'Thêm Pallet (Tự sinh mã con nếu chia lô)'}
@@ -952,7 +1079,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           <button
             type="button"
             onClick={resetForm}
-            className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-[#c8ccd2] px-4 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-4 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Làm mới form
@@ -960,7 +1087,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           {formMsg && (
             <span
               className={`text-xs ${
-                formMsg.kind === 'ok' ? 'text-[#7fae7a]' : 'text-[#e8b84b]'
+                formMsg.kind === 'ok' ? 'text-[#15803d]' : 'text-[#b45309]'
               }`}
             >
               {formMsg.text}
@@ -969,7 +1096,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           <button
             type="button"
             onClick={handleExportCSV}
-            className="ml-auto bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-[#c8ccd2] px-4 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="ml-auto bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-4 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Xuất CSV
@@ -978,21 +1105,21 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       </form>
 
       {/* Pallet Table */}
-      <div className="bg-[#171b1f] border border-[#2d333b] p-5 space-y-4">
+      <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-[#ff7a29]">Danh sách Pallet</h3>
+          <h3 className="text-sm font-semibold text-[#0f766e]">Danh sách Pallet</h3>
           <div className="flex flex-wrap items-center gap-2.5 flex-1 max-w-2xl justify-end">
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Tìm theo mã pallet, mã LPN, mã lô hoặc tên mặt hàng..."
-              className="flex-1 min-w-[200px] bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-3 py-1.5 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-3 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
             />
             <select
               value={filterStatus}
               onChange={(e) => setFilterStatus(e.target.value as typeof filterStatus)}
-              className="bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-3 py-1.5 text-xs text-[#e9e7e0]"
+              className="bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-3 py-1.5 text-xs text-[#0f172a]"
             >
               <option value="all">Tất cả trạng thái</option>
               <option value="in">Đang tồn kho</option>
@@ -1005,15 +1132,16 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           </div>
         </div>
 
-        <div className="overflow-x-auto border border-[#2d333b]">
+        <div className="overflow-x-auto border border-[#dbe3ec]">
           <table className="w-full border-collapse text-xs">
             <thead>
-              <tr className="bg-[#1e2329] text-[#8b9098] border-b border-[#2d333b] text-left">
+              <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Mã pallet / LPN</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">SKU / Phân loại</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Mã lô (Lot)</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">ABC</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Vị trí 3D</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Mặt hàng</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Tên sản phẩm</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Ngày vào</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">SL</th>
                 <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">Thành tiền</th>
@@ -1024,7 +1152,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Thao tác</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#252a30]">
+            <tbody className="divide-y divide-[#e2e8f0]">
               {filteredList.map((p) => {
                 const weight = (p.qty || 0) * (p.unitWeight || 0);
                 const amount = (p.qty || 0) * (p.price || 0);
@@ -1049,19 +1177,27 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                 }
 
                 return (
-                  <tr key={p.id} className="hover:bg-[#ff7a29]/[0.04]">
+                  <tr key={p.id} className="hover:bg-[#0f766e]/[0.04]">
                     <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap">
-                      <div className="font-semibold text-[#e9e7e0]">
+                      <div className="font-semibold text-[#0f172a]">
                         {p.code}
                         {p.batchIndex && (
-                          <span className="text-[#ff7a29] ml-1.5">({p.batchIndex})</span>
+                          <span className="text-[#0f766e] ml-1.5">({p.batchIndex})</span>
                         )}
                       </div>
                       {p.lpnCode && (
-                        <div className="text-[10px] text-[#8b9098]">{p.lpnCode}</div>
+                        <div className="text-[10px] text-[#64748b]">{p.lpnCode}</div>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#c8ccd2]">
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <div className="font-mono-tabular font-semibold text-[#0f766e]">
+                        {p.skuCode || '—'}
+                      </div>
+                      <div className="text-[10px] text-[#64748b]">
+                        {p.category ? getCategoryLabel(p.category) : '—'}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#334155]">
                       {p.lotNumber || '—'}
                     </td>
                     <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap font-semibold">
@@ -1069,35 +1205,35 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         <span
                           className={
                             pAbc === 'A'
-                              ? 'text-[#ff7a29]'
+                              ? 'text-[#0f766e]'
                               : pAbc === 'B'
-                              ? 'text-[#4d8fb5]'
-                              : 'text-[#8b9098]'
+                              ? 'text-[#0284c7]'
+                              : 'text-[#64748b]'
                           }
                         >
                           Nhóm {pAbc}
                         </span>
                       ) : (
-                        <span className="text-[#6c737c]">—</span>
+                        <span className="text-[#64748b]">—</span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#ff7a29] font-medium">
+                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#0f766e] font-medium">
                       {locStr}
                     </td>
-                    <td className="py-2.5 px-3 text-[#e9e7e0] min-w-[170px]">{p.name}</td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#9aa0a8]">
+                    <td className="py-2.5 px-3 text-[#0f172a] min-w-[170px]">{p.name}</td>
+                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#475569]">
                       {fmtDate(p.dateIn)}
                     </td>
                     <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
                       {p.qty} {p.unit}
                     </td>
-                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#e9e7e0]">
+                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#0f172a]">
                       {fmtVND(amount)}
                     </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#9aa0a8]">
+                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#475569]">
                       {p.expiry ? fmtDate(p.expiry) : '—'}
                     </td>
-                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#9aa0a8]">
+                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#475569]">
                       {days === null ? '—' : `${days} ngày`}
                     </td>
                     <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
@@ -1107,14 +1243,14 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                       <span
                         className={
                           st.out
-                            ? 'text-[#8b9098]'
+                            ? 'text-[#64748b]'
                             : st.effectiveQc === 'locked'
-                            ? 'text-[#e07a7a]'
+                            ? 'text-[#b91c1c]'
                             : st.effectiveQc === 'quarantine'
-                            ? 'text-[#ff7a29]'
+                            ? 'text-[#0f766e]'
                             : st.expiryState === 'expiring'
-                            ? 'text-[#e8b84b]'
-                            : 'text-[#7fae7a]'
+                            ? 'text-[#b45309]'
+                            : 'text-[#15803d]'
                         }
                       >
                         {statusParts.join(' · ')}
@@ -1126,7 +1262,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                           <button
                             type="button"
                             onClick={() => onLocateIn3D(p.id)}
-                            className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-[#ff7a29] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#0f766e] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
                             title="Xem & Di chuyển trong kho 3D"
                           >
                             <MapPin className="w-3 h-3" />
@@ -1136,7 +1272,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         <button
                           type="button"
                           onClick={() => onOpenDetail(p.id)}
-                          className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-[#c8ccd2] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Eye className="w-3 h-3" />
                           Chi tiết
@@ -1144,7 +1280,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         <button
                           type="button"
                           onClick={() => startEdit(p)}
-                          className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-[#c8ccd2] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Edit3 className="w-3 h-3" />
                           Sửa
@@ -1152,7 +1288,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         <button
                           type="button"
                           onClick={() => onDeletePallet(p.id)}
-                          className="bg-[#c94f4f]/15 hover:bg-[#c94f4f] border border-[#c94f4f]/40 text-[#e07a7a] hover:text-white px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          className="bg-[#dc2626]/15 hover:bg-[#dc2626] border border-[#dc2626]/40 text-[#b91c1c] hover:text-white px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />
                           Xóa
@@ -1165,7 +1301,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             </tbody>
           </table>
           {filteredList.length === 0 && (
-            <div className="p-8 text-center text-xs text-[#8b9098]">
+            <div className="p-8 text-center text-xs text-[#64748b]">
               Không có pallet nào phù hợp bộ lọc.
             </div>
           )}

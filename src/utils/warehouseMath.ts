@@ -97,6 +97,13 @@ export function todayISO(): string {
   return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
 }
 
+export function shiftDaysISO(baseIso: string, deltaDays: number): string {
+  const d = new Date((baseIso || todayISO()) + 'T00:00:00');
+  d.setDate(d.getDate() + deltaDays);
+  const off = d.getTimezoneOffset();
+  return new Date(d.getTime() - off * 60000).toISOString().slice(0, 10);
+}
+
 export function nowLocalISO(): string {
   const d = new Date();
   const off = d.getTimezoneOffset();
@@ -108,6 +115,60 @@ export function daysBetween(isoStart?: string, isoEnd?: string | null): number |
   const a = new Date(isoStart + 'T00:00:00');
   const b = new Date((isoEnd || todayISO()) + 'T00:00:00');
   return Math.max(0, Math.round((b.getTime() - a.getTime()) / 86400000));
+}
+
+/**
+ * Deterministic chronological sequence key for tie-breaking pallets imported on the same day.
+ */
+export function getPalletChronoOrder(p: PalletRecord): number {
+  if (typeof p.createdAtMs === 'number' && Number.isFinite(p.createdAtMs)) {
+    return p.createdAtMs;
+  }
+  const m = (p.code || '').match(/(\d+)/g);
+  if (m && m.length > 0) {
+    const tail = parseInt(m[m.length - 1], 10);
+    if (Number.isFinite(tail)) return tail;
+  }
+  return 0;
+}
+
+/**
+ * Unified FIFO / LIFO / FEFO comparator:
+ * - FIFO: Oldest dateIn first, then earliest createdAtMs/code sequence
+ * - LIFO: Newest dateIn/mfgDate first, then latest createdAtMs/code sequence
+ * - FEFO: Earliest expiry first, then oldest dateIn/createdAtMs
+ */
+export function comparePalletsByRule(
+  a: PalletRecord,
+  b: PalletRecord,
+  rule: WarehouseRule
+): number {
+  if (rule === 'FEFO') {
+    const expA = a.expiry || '9999-12-31';
+    const expB = b.expiry || '9999-12-31';
+    if (expA !== expB) return expA.localeCompare(expB);
+    const inA = a.dateIn || a.mfgDate || '';
+    const inB = b.dateIn || b.mfgDate || '';
+    if (inA !== inB) return inA.localeCompare(inB);
+    return getPalletChronoOrder(a) - getPalletChronoOrder(b);
+  }
+  if (rule === 'LIFO') {
+    const inA = a.dateIn || a.mfgDate || '';
+    const inB = b.dateIn || b.mfgDate || '';
+    if (inA !== inB) return inB.localeCompare(inA);
+    const mfgA = a.mfgDate || a.dateIn || '';
+    const mfgB = b.mfgDate || b.dateIn || '';
+    if (mfgA !== mfgB) return mfgB.localeCompare(mfgA);
+    return getPalletChronoOrder(b) - getPalletChronoOrder(a);
+  }
+  // FIFO
+  const inA = a.dateIn || a.mfgDate || '';
+  const inB = b.dateIn || b.mfgDate || '';
+  if (inA !== inB) return inA.localeCompare(inB);
+  const mfgA = a.mfgDate || a.dateIn || '';
+  const mfgB = b.mfgDate || b.dateIn || '';
+  if (mfgA !== mfgB) return mfgA.localeCompare(mfgB);
+  return getPalletChronoOrder(a) - getPalletChronoOrder(b);
 }
 
 export function getEffectiveQcStatus(p: PalletRecord): QcStatus {
@@ -446,25 +507,9 @@ export function getAisleOffsetForRow(
 
 export function getDockWorldPos(p: WarehouseParams, layout: WarehouseLayout): THREE.Vector3 {
   if (layout.alongLength) {
-    return new THREE.Vector3(-Math.max(3.5, p.plL * 2.5), p.plH / 2, p.W * 0.5);
+    return new THREE.Vector3(-Math.max(4.0, p.plL * 2.8), p.plH / 2, p.W * 0.5);
   }
-  return new THREE.Vector3(p.L * 0.5, p.plH / 2, -Math.max(3.5, p.plL * 2.5));
-}
-
-export function getStagingZonePos(p: WarehouseParams, layout: WarehouseLayout): THREE.Vector3 {
-  const dock = getDockWorldPos(p, layout);
-  if (layout.alongLength) {
-    return new THREE.Vector3(dock.x, 0, Math.max(3.5, p.W * 0.2));
-  }
-  return new THREE.Vector3(Math.max(3.5, p.L * 0.2), 0, dock.z);
-}
-
-export function getQuarantineZonePos(p: WarehouseParams, layout: WarehouseLayout): THREE.Vector3 {
-  const dock = getDockWorldPos(p, layout);
-  if (layout.alongLength) {
-    return new THREE.Vector3(dock.x, 0, Math.min(p.W - 3.5, p.W * 0.82));
-  }
-  return new THREE.Vector3(Math.min(p.L - 3.5, p.L * 0.82), 0, dock.z);
+  return new THREE.Vector3(p.L * 0.5, p.plH / 2, -Math.max(4.0, p.plL * 2.8));
 }
 
 /**
@@ -589,25 +634,8 @@ export function arrangeWarehouseSlots(
   const inStock = pallets.filter((p) => !p.dateOut);
 
   // Sort pallets inside each ABC priority tier by zoneRule
-  const prioritySort = (a: PalletRecord, b: PalletRecord): number => {
-    if (zoneRule === 'FEFO') {
-      const expA = a.expiry || '9999-12-31';
-      const expB = b.expiry || '9999-12-31';
-      if (expA !== expB) return expA.localeCompare(expB);
-      return (a.dateIn || '').localeCompare(b.dateIn || '');
-    }
-    if (zoneRule === 'LIFO') {
-      const dA = a.mfgDate || a.dateIn || '';
-      const dB = b.mfgDate || b.dateIn || '';
-      if (dA !== dB) return dB.localeCompare(dA); // newest first -> front/top
-      return (b.lotNumber || '').localeCompare(a.lotNumber || '');
-    }
-    // FIFO
-    const dA = a.dateIn || a.mfgDate || '';
-    const dB = b.dateIn || b.mfgDate || '';
-    if (dA !== dB) return dA.localeCompare(dB);
-    return (a.lotNumber || '').localeCompare(b.lotNumber || '');
-  };
+  const prioritySort = (a: PalletRecord, b: PalletRecord): number =>
+    comparePalletsByRule(a, b, zoneRule);
 
   const used = new Set<number>();
   const newSlotById = new Map<string, number>();
@@ -667,25 +695,7 @@ export function suggestFefoFifoAllocation(
     return true;
   });
 
-  return eligible.sort((a, b) => {
-    if (strategy === 'FEFO') {
-      const expA = a.expiry || '9999-12-31';
-      const expB = b.expiry || '9999-12-31';
-      if (expA !== expB) return expA.localeCompare(expB);
-      return (a.dateIn || '').localeCompare(b.dateIn || '');
-    }
-    if (strategy === 'LIFO') {
-      const dA = a.mfgDate || a.dateIn || '';
-      const dB = b.mfgDate || b.dateIn || '';
-      if (dA !== dB) return dB.localeCompare(dA);
-      return (b.lotNumber || '').localeCompare(a.lotNumber || '');
-    }
-    // FIFO
-    const dA = a.dateIn || a.mfgDate || '';
-    const dB = b.dateIn || b.mfgDate || '';
-    if (dA !== dB) return dA.localeCompare(dB);
-    return (a.lotNumber || '').localeCompare(b.lotNumber || '');
-  });
+  return eligible.sort((a, b) => comparePalletsByRule(a, b, strategy));
 }
 
 export function resolveSlotAssignments(
@@ -780,25 +790,33 @@ export const DEFAULT_PARAMS: WarehouseParams = {
 
 export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletRecord[] {
   const today = todayISO();
+  const baseSeedMs = Date.now() - 86_400_000;
   if (zoneId === 'material') {
+    const d0 = today;
+    const d1 = shiftDaysISO(today, -1);
+    const d4 = shiftDaysISO(today, -4);
+    const d13 = shiftDaysISO(today, -13);
+    const d14 = shiftDaysISO(today, -14);
+    const d19 = shiftDaysISO(today, -19);
+    const d20 = shiftDaysISO(today, -20);
     return [
       {
         id: 'mat_p1',
         code: 'VL-0001',
         productGroup: 'PVC',
         lpnCode: 'LPN-VL-0001',
-        lotNumber: 'PVC-261215-001',
+        lotNumber: generateStandardLotCode('PVC', d0, 1),
         supplierLot: 'SP-PVC-01',
-        mfgDate: '2026-12-15',
+        mfgDate: d0,
         name: 'Hạt nhựa nguyên sinh PVC',
-        dateIn: '2026-12-15',
+        dateIn: d0,
         dateOut: '',
         qty: 40,
         unit: 'bao',
         price: 680000,
         unitWeight: 25,
-        expiry: '2029-12-15',
-        note: 'Lô SX mới nhất - Xếp phía trước/tầng trên theo LIFO (Nhóm A)',
+        expiry: shiftDaysISO(today, 1095),
+        note: 'Lô SX mới nhất - Xếp phía trên/phía trước theo LIFO (Nhóm A)',
         receiverName: 'Nguyễn Minh Tuấn',
         delivererName: 'Lê Anh Thư',
         truckPlate: '51F-554.56',
@@ -808,16 +826,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'normal',
         asnCode: 'ASN-VL-091',
         putAwayVerified: true,
-        slotIndex: 0,
+        createdAtMs: baseSeedMs + 40,
+        slotIndex: 696,
         movementHistory: [
           {
             id: 'm_mat_1',
-            time: '2026-12-15 08:20',
+            time: `${d0} 08:20`,
             action: 'PUT_AWAY',
-            fromLoc: 'Staging Area',
-            toLoc: 'A1-T1',
+            fromLoc: 'Bãi xe nhập / xuất',
+            toLoc: 'A1-T4',
             actor: 'Nguyễn Văn Hùng (Xe nâng)',
-            note: 'Cất lô PVC-261215-001 ưu tiên phía trước theo LIFO',
+            note: 'Cất lô PVC ưu tiên phía trên/phía trước theo LIFO',
           },
         ],
       },
@@ -826,18 +845,18 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'VL-0002',
         productGroup: 'PVC',
         lpnCode: 'LPN-VL-0002',
-        lotNumber: 'PVC-261201-002',
+        lotNumber: generateStandardLotCode('PVC', d14, 2),
         supplierLot: 'SP-PVC-00',
-        mfgDate: '2026-12-01',
+        mfgDate: d14,
         name: 'Hạt nhựa nguyên sinh PVC (Lô cũ)',
-        dateIn: '2026-12-02',
+        dateIn: d13,
         dateOut: '',
         qty: 32,
         unit: 'bao',
         price: 620000,
         unitWeight: 25,
-        expiry: '2029-12-01',
-        note: 'Lô nhập trước - Đẩy lùi về sau theo nguyên tắc LIFO',
+        expiry: shiftDaysISO(today, 1080),
+        note: 'Lô nhập trước - Đẩy lùi về sau/tầng dưới theo nguyên tắc LIFO',
         receiverName: 'Nguyễn Minh Tuấn',
         delivererName: 'Lê Anh Thư',
         truckPlate: '51F-554.56',
@@ -847,6 +866,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'normal',
         asnCode: 'ASN-VL-085',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 20,
         slotIndex: 12,
         movementHistory: [],
       },
@@ -855,17 +875,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'VL-0003',
         productGroup: 'TC',
         lpnCode: 'LPN-VL-0003',
-        lotNumber: 'TC-261214-001',
+        lotNumber: generateStandardLotCode('TC', d1, 1),
         supplierLot: 'HP-STEEL-14',
-        mfgDate: '2026-12-14',
+        mfgDate: d1,
         name: 'Thép cuộn cán nguội Hòa Phát',
-        dateIn: '2026-12-14',
+        dateIn: d1,
         dateOut: '',
         qty: 12,
         unit: 'cuộn',
         price: 3850000,
         unitWeight: 180,
-        expiry: '2030-12-14',
+        expiry: shiftDaysISO(today, 1460),
         note: 'Nhóm A giá trị cao - Gần cửa xuất/nhập',
         receiverName: 'Trần Văn Hùng',
         delivererName: 'Phạm Quốc Bảo',
@@ -876,7 +896,8 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'normal',
         asnCode: 'ASN-VL-090',
         putAwayVerified: true,
-        slotIndex: 1,
+        createdAtMs: baseSeedMs + 30,
+        slotIndex: 465,
         movementHistory: [],
       },
       {
@@ -884,18 +905,18 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'VL-0004',
         productGroup: 'XM',
         lpnCode: 'LPN-VL-0004',
-        lotNumber: 'XM-261125-001',
+        lotNumber: generateStandardLotCode('XM', d20, 1),
         supplierLot: 'HT-CEM-25',
-        mfgDate: '2026-11-25',
+        mfgDate: d20,
         name: 'Xi măng PCB40 Hà Tiên',
-        dateIn: '2026-11-26',
+        dateIn: d19,
         dateOut: '',
         qty: 40,
         unit: 'bao',
         price: 92000,
         unitWeight: 50,
-        expiry: '2027-05-25',
-        note: 'Nhóm C - Bố trí khu vực sau/tầng cao',
+        expiry: shiftDaysISO(today, 160),
+        note: 'Nhóm C - Bố trí khu vực sau/tầng thấp hơn hàng mới',
         receiverName: 'Trần Văn Hùng',
         delivererName: 'Đỗ Hoàng Nam',
         truckPlate: '60C-319.44',
@@ -905,6 +926,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'normal',
         asnCode: 'ASN-VL-082',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 10,
         slotIndex: 22,
         movementHistory: [],
       },
@@ -913,18 +935,18 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'VL-0005',
         productGroup: 'GM',
         lpnCode: 'LPN-VL-0005',
-        lotNumber: 'GM-261210-001',
+        lotNumber: generateStandardLotCode('GM', d4, 1),
         supplierLot: 'VIG-10',
-        mfgDate: '2026-12-10',
+        mfgDate: d4,
         name: 'Gạch men ốp lát 60x60 Viglacera',
-        dateIn: '2026-12-11',
+        dateIn: d4,
         dateOut: '',
         qty: 50,
         unit: 'thùng',
         price: 195000,
         unitWeight: 22,
-        expiry: '2031-12-10',
-        note: 'Nhóm B trung gian',
+        expiry: shiftDaysISO(today, 1825),
+        note: 'Nhóm B biệt trữ kiểm định',
         receiverName: 'Nguyễn Minh Tuấn',
         delivererName: 'Phạm Quốc Bảo',
         truckPlate: '51C-882.10',
@@ -934,6 +956,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'fragile',
         asnCode: 'ASN-VL-088',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 25,
         slotIndex: 14,
         movementHistory: [],
       },
@@ -941,23 +964,28 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
   }
 
   if (zoneId === 'cold') {
+    const d2 = shiftDaysISO(today, -2);
+    const d7 = shiftDaysISO(today, -7);
+    const d10 = shiftDaysISO(today, -10);
+    const d14 = shiftDaysISO(today, -14);
+    const d17 = shiftDaysISO(today, -17);
     return [
       {
         id: 'cold_p1',
         code: 'KL-0001',
         productGroup: 'TX',
         lpnCode: 'LPN-KL-0001',
-        lotNumber: 'TX-260610-001',
+        lotNumber: generateStandardLotCode('TX', shiftDaysISO(today, -180), 1),
         supplierLot: 'THP-09',
-        mfgDate: '2026-06-10',
+        mfgDate: shiftDaysISO(today, -180),
         name: 'Sữa chua uống Probi 65ml',
-        dateIn: '2026-12-01',
+        dateIn: d14,
         dateOut: '',
         qty: 80,
         unit: 'thùng',
         price: 220000,
         unitWeight: 6.5,
-        expiry: '2027-01-12',
+        expiry: shiftDaysISO(today, 28),
         note: 'Hạn SD ngắn nhất - Xếp sát cửa xuất FEFO (Nhóm A)',
         receiverName: 'Nguyễn Minh Tuấn',
         delivererName: 'Đỗ Hoàng Nam',
@@ -968,6 +996,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'cold',
         asnCode: 'ASN-KL-083',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 10,
         slotIndex: 0,
         movementHistory: [],
       },
@@ -976,17 +1005,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'KL-0002',
         productGroup: 'DL',
         lpnCode: 'LPN-KL-0002',
-        lotNumber: 'DL-261015-001',
+        lotNumber: generateStandardLotCode('DL', shiftDaysISO(today, -60), 1),
         supplierLot: 'DL-VN-882',
-        mfgDate: '2026-10-15',
+        mfgDate: shiftDaysISO(today, -60),
         name: 'Sữa tươi thanh trùng Dutch Lady 1L',
-        dateIn: '2026-12-05',
+        dateIn: d10,
         dateOut: '',
         qty: 60,
         unit: 'thùng',
         price: 390000,
         unitWeight: 12,
-        expiry: '2027-04-15',
+        expiry: shiftDaysISO(today, 120),
         note: 'Nhóm A giá trị cao - Đạt chuẩn lạnh',
         receiverName: 'Nguyễn Minh Tuấn',
         delivererName: 'Lê Anh Thư',
@@ -997,6 +1026,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'cold',
         asnCode: 'ASN-KL-085',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 20,
         slotIndex: 1,
         movementHistory: [],
       },
@@ -1005,17 +1035,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'KL-0003',
         productGroup: 'CH',
         lpnCode: 'LPN-KL-0003',
-        lotNumber: 'CH-261212-001',
+        lotNumber: generateStandardLotCode('CH', shiftDaysISO(today, -3), 1),
         supplierLot: 'SAL-NW-12',
-        mfgDate: '2026-12-12',
+        mfgDate: shiftDaysISO(today, -3),
         name: 'Cá hồi Phi lê Na Uy (-18°C)',
-        dateIn: '2026-12-13',
+        dateIn: d2,
         dateOut: '',
         qty: 45,
         unit: 'thùng',
         price: 1650000,
         unitWeight: 10,
-        expiry: '2027-09-20',
+        expiry: shiftDaysISO(today, 280),
         note: 'Hạn dài - Xếp lùi về sau theo FEFO',
         receiverName: 'Trần Văn Hùng',
         delivererName: 'Phạm Quốc Bảo',
@@ -1026,6 +1056,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'cold',
         asnCode: 'ASN-KL-089',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 40,
         slotIndex: 10,
         movementHistory: [],
       },
@@ -1034,17 +1065,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'KL-0004',
         productGroup: 'BA',
         lpnCode: 'LPN-KL-0004',
-        lotNumber: 'BA-261118-001',
+        lotNumber: generateStandardLotCode('BA', shiftDaysISO(today, -27), 1),
         supplierLot: 'ANC-1118',
-        mfgDate: '2026-11-18',
+        mfgDate: shiftDaysISO(today, -27),
         name: 'Bơ lạt Anchor New Zealand 5kg',
-        dateIn: '2026-12-08',
+        dateIn: d7,
         dateOut: '',
         qty: 30,
         unit: 'thùng',
         price: 410000,
         unitWeight: 5,
-        expiry: '2027-06-30',
+        expiry: shiftDaysISO(today, 195),
         note: 'Nhóm B vùng trung gian',
         receiverName: 'Trần Văn Hùng',
         delivererName: 'Lê Anh Thư',
@@ -1055,6 +1086,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'cold',
         asnCode: 'ASN-KL-087',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 30,
         slotIndex: 11,
         movementHistory: [],
       },
@@ -1063,18 +1095,18 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         code: 'KL-0005',
         productGroup: 'KC',
         lpnCode: 'LPN-KL-0005',
-        lotNumber: 'KC-261102-001',
+        lotNumber: generateStandardLotCode('KC', shiftDaysISO(today, -43), 1),
         supplierLot: 'KCN-02',
-        mfgDate: '2026-11-02',
+        mfgDate: shiftDaysISO(today, -43),
         name: 'Kem viên Vani hộp nhỏ',
-        dateIn: '2026-11-28',
+        dateIn: d17,
         dateOut: '',
         qty: 20,
         unit: 'thùng',
         price: 110000,
         unitWeight: 4,
-        expiry: '2027-05-15',
-        note: 'Nhóm C giá trị thấp - Khu vực sau/tầng cao',
+        expiry: shiftDaysISO(today, 150),
+        note: 'Nhóm C giá trị thấp - Biệt trữ kiểm tra nhiệt độ',
         receiverName: 'Nguyễn Minh Tuấn',
         delivererName: 'Đỗ Hoàng Nam',
         truckPlate: '60C-319.44',
@@ -1084,6 +1116,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
         storageType: 'cold',
         asnCode: 'ASN-KL-080',
         putAwayVerified: true,
+        createdAtMs: baseSeedMs + 5,
         slotIndex: 20,
         movementHistory: [],
       },
@@ -1091,24 +1124,29 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
   }
 
   // Default: 'normal' (Kho thường - FIFO + ABC)
+  const d14 = shiftDaysISO(today, -14);
+  const d9 = shiftDaysISO(today, -9);
+  const d6 = shiftDaysISO(today, -6);
+  const d2 = shiftDaysISO(today, -2);
+  const d1 = shiftDaysISO(today, -1);
   return [
     {
       id: 'p1',
       code: 'PL-0001',
       productGroup: 'HH',
       lpnCode: 'LPN-2612-0001',
-      lotNumber: 'HH-261120-001',
+      lotNumber: generateStandardLotCode('HH', shiftDaysISO(today, -25), 1),
       supplierLot: 'ACE-2611',
-      mfgDate: '2026-11-20',
+      mfgDate: shiftDaysISO(today, -25),
       name: 'Mì gói Hảo Hảo Tôm Chua Cay',
-      dateIn: '2026-12-01',
+      dateIn: d14,
       dateOut: '',
       qty: 120,
       unit: 'thùng',
       price: 118000,
       unitWeight: 3.2,
-      expiry: '2027-05-20',
-      note: 'Nhập trước (FIFO) - Nhóm A gần cửa xuất/nhập',
+      expiry: shiftDaysISO(today, 155),
+      note: 'Nhập trước nhất (FIFO) - Xuất trước tiên (Nhóm A gần cửa)',
       receiverName: 'Nguyễn Minh Tuấn',
       delivererName: 'Lê Anh Thư',
       truckPlate: '51F-554.56',
@@ -1118,22 +1156,23 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       storageType: 'fragile',
       asnCode: 'ASN-2026-081',
       putAwayVerified: true,
+      createdAtMs: baseSeedMs + 10,
       slotIndex: 0,
       movementHistory: [
         {
           id: 'm1',
-          time: `${today} 08:15`,
+          time: `${d14} 08:15`,
           action: 'QC_PASSED',
-          fromLoc: 'Dock 01',
-          toLoc: 'Staging Area',
+          fromLoc: 'Bãi xe nhập / xuất',
+          toLoc: 'Kiểm định QC',
           actor: 'Trần Thị Mai (QC)',
-          note: 'Đạt kiểm định mẫu, cấp mã lô HH-261120-001',
+          note: 'Đạt kiểm định mẫu, cấp mã lô chuẩn',
         },
         {
           id: 'm2',
-          time: `${today} 08:32`,
+          time: `${d14} 08:32`,
           action: 'PUT_AWAY',
-          fromLoc: 'Staging Area',
+          fromLoc: 'Bãi xe nhập / xuất',
           toLoc: 'A1-T1',
           actor: 'Nguyễn Văn Hùng (Xe nâng)',
           note: 'Xếp FIFO tầng dưới gần cửa kho',
@@ -1145,17 +1184,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       code: 'PL-0002',
       productGroup: 'DN',
       lpnCode: 'LPN-2612-0002',
-      lotNumber: 'DN-261205-001',
+      lotNumber: generateStandardLotCode('DN', shiftDaysISO(today, -10), 1),
       supplierLot: 'NEP-901',
-      mfgDate: '2026-12-05',
+      mfgDate: shiftDaysISO(today, -10),
       name: 'Dầu ăn Neptune Light 2L',
-      dateIn: '2026-12-06',
+      dateIn: d9,
       dateOut: '',
       qty: 75,
       unit: 'thùng',
       price: 495000,
       unitWeight: 12,
-      expiry: '2028-06-05',
+      expiry: shiftDaysISO(today, 540),
       note: 'Nhóm A doanh thu cao - Gần cửa kho',
       receiverName: 'Nguyễn Minh Tuấn',
       delivererName: 'Lê Anh Thư',
@@ -1166,6 +1205,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       storageType: 'normal',
       asnCode: 'ASN-2026-082',
       putAwayVerified: true,
+      createdAtMs: baseSeedMs + 20,
       slotIndex: 1,
       movementHistory: [],
     },
@@ -1174,17 +1214,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       code: 'PL-0003',
       productGroup: 'NM',
       lpnCode: 'LPN-2612-0003',
-      lotNumber: 'NM-261208-001',
+      lotNumber: generateStandardLotCode('NM', shiftDaysISO(today, -7), 1),
       supplierLot: 'MSN-1208',
-      mfgDate: '2026-12-08',
+      mfgDate: shiftDaysISO(today, -7),
       name: 'Nước mắm Nam Ngư Đệ Nhị',
-      dateIn: '2026-12-09',
+      dateIn: d6,
       dateOut: '',
       qty: 50,
       unit: 'thùng',
       price: 215000,
       unitWeight: 9.5,
-      expiry: '2028-02-08',
+      expiry: shiftDaysISO(today, 420),
       note: 'Nhóm B - Khu vực trung gian',
       receiverName: 'Trần Văn Hùng',
       delivererName: 'Phạm Quốc Bảo',
@@ -1195,6 +1235,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       storageType: 'normal',
       asnCode: 'ASN-2026-083',
       putAwayVerified: true,
+      createdAtMs: baseSeedMs + 30,
       slotIndex: 10,
       movementHistory: [],
     },
@@ -1203,17 +1244,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       code: 'PL-0004',
       productGroup: 'PP',
       lpnCode: 'LPN-2612-0004',
-      lotNumber: 'PP-261212-001',
+      lotNumber: generateStandardLotCode('PP', shiftDaysISO(today, -3), 1),
       supplierLot: 'PUL-12',
-      mfgDate: '2026-12-12',
+      mfgDate: shiftDaysISO(today, -3),
       name: 'Khăn giấy hộp Pulppy Classic',
-      dateIn: '2026-12-13',
+      dateIn: d2,
       dateOut: '',
       qty: 35,
       unit: 'thùng',
       price: 98000,
       unitWeight: 4.5,
-      expiry: '2029-12-12',
+      expiry: shiftDaysISO(today, 1095),
       note: 'Nhóm C - Xếp khu vực sau / tầng cao',
       receiverName: 'Trần Văn Hùng',
       delivererName: 'Phạm Quốc Bảo',
@@ -1224,6 +1265,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       storageType: 'normal',
       asnCode: 'ASN-2026-084',
       putAwayVerified: true,
+      createdAtMs: baseSeedMs + 40,
       slotIndex: 22,
       movementHistory: [],
     },
@@ -1232,17 +1274,17 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       code: 'PL-0005',
       productGroup: 'DB',
       lpnCode: 'LPN-2612-0005',
-      lotNumber: 'DB-261214-001',
+      lotNumber: generateStandardLotCode('DB', d1, 1),
       supplierLot: 'BHS-14',
-      mfgDate: '2026-12-14',
+      mfgDate: d1,
       name: 'Đường tinh luyện Biên Hòa 1kg',
-      dateIn: '2026-12-14',
+      dateIn: d1,
       dateOut: '',
       qty: 28,
       unit: 'bao',
       price: 112000,
       unitWeight: 20,
-      expiry: '2027-12-14',
+      expiry: shiftDaysISO(today, 365),
       note: 'Tách biệt trữ kiểm tra độ ẩm bao bì',
       receiverName: 'Nguyễn Minh Tuấn',
       delivererName: 'Đỗ Hoàng Nam',
@@ -1253,6 +1295,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       storageType: 'normal',
       asnCode: 'ASN-2026-085',
       putAwayVerified: true,
+      createdAtMs: baseSeedMs + 50,
       slotIndex: 23,
       movementHistory: [],
     },
@@ -1289,7 +1332,7 @@ export function createInitialAsnsForZone(zoneId: WarehouseZoneId): AsnRecord[] {
         outerCondition: 'ok',
         anomalyNote: '',
         anomalyPhotos: [],
-        qcInspector: 'Lê Minh Khôi (QC)',
+        qcInspector: '',
         lotNumber: generateStandardLotCode('PVC', today, 2),
         supplierLot: 'BM-PVC-26',
         mfgDate: today,
@@ -1328,7 +1371,7 @@ export function createInitialAsnsForZone(zoneId: WarehouseZoneId): AsnRecord[] {
         outerCondition: 'ok',
         anomalyNote: '',
         anomalyPhotos: [],
-        qcInspector: 'Trần Thị Mai (QC)',
+        qcInspector: '',
         lotNumber: generateStandardLotCode('PB', today, 1),
         supplierLot: 'VNM-PRO-12',
         mfgDate: today,
@@ -1366,7 +1409,7 @@ export function createInitialAsnsForZone(zoneId: WarehouseZoneId): AsnRecord[] {
       outerCondition: 'ok',
       anomalyNote: '',
       anomalyPhotos: [],
-      qcInspector: 'Trần Thị Mai (QC)',
+      qcInspector: '',
       lotNumber: generateStandardLotCode('HH', today, 1),
       supplierLot: 'ACE-2612',
       mfgDate: today,

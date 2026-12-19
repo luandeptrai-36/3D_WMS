@@ -7,6 +7,7 @@ import {
 } from '../types/warehouse';
 import {
   WAREHOUSE_ZONES,
+  comparePalletsByRule,
   computeAbcClassification,
   fileToDataURLCompressed,
   fmtDate,
@@ -99,7 +100,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
     const ctx = cvs.getContext('2d');
     if (!ctx) return;
 
-    ctx.strokeStyle = '#ffffff';
+    ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 2.2;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
@@ -199,13 +200,9 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
       );
     })
     .sort((a, b) => {
-      if (ioType === 'out' && strategy === 'FEFO') {
-        return (a.expiry || '9999-12-31').localeCompare(b.expiry || '9999-12-31');
-      }
-      if (ioType === 'out' && strategy === 'LIFO') {
-        return (b.mfgDate || b.dateIn || '').localeCompare(a.mfgDate || a.dateIn || '');
-      }
-      return (a.dateIn || a.mfgDate || '').localeCompare(b.dateIn || b.mfgDate || '');
+      const effectiveRule =
+        ioType === 'out' && strategy !== 'MANUAL' ? strategy : WAREHOUSE_ZONES[zoneId].rule;
+      return comparePalletsByRule(a, b, effectiveRule);
     });
 
   const isBlockedForOutbound = (p: PalletRecord): string | null => {
@@ -431,55 +428,55 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
   return (
     <div className="max-w-[1440px] mx-auto px-5 py-6 space-y-6">
       <div>
-        <h2 className="font-display text-2xl font-semibold text-[#e9e7e0]">
+        <h2 className="font-display text-2xl font-semibold text-[#0f172a]">
           Nhập / Xuất kho &amp; Ký nhận điện tử — {zoneMeta.label} ({zoneMeta.rule})
         </h2>
-        <p className="text-xs text-[#8b9098] mt-1">
-          Chiến lược mặc định của khu kho này: <b className="text-[#ff7a29]">{zoneMeta.ruleTitle}</b>. Quét PDA xác nhận đúng lô trước khi xuất bến.
+        <p className="text-xs text-[#64748b] mt-1">
+          Chiến lược mặc định của khu kho này: <b className="text-[#0f766e]">{zoneMeta.ruleTitle}</b>. Quét PDA xác nhận đúng lô trước khi xuất bến.
         </p>
       </div>
 
       {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 border border-[#2d333b] bg-[#171b1f] divide-y sm:divide-y-0 sm:divide-x divide-[#2d333b]">
+      <div className="grid grid-cols-2 sm:grid-cols-4 border border-[#dbe3ec] bg-white divide-y sm:divide-y-0 sm:divide-x divide-[#e2e8f0]">
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Tổng số phiếu</div>
-          <div className="font-mono-tabular text-2xl font-semibold text-[#e9e7e0] mt-1">
+          <div className="text-xs text-[#64748b]">Tổng số phiếu</div>
+          <div className="font-mono-tabular text-2xl font-semibold text-[#0f172a] mt-1">
             {ioRecords.length}
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Phiếu Nhập kho</div>
-          <div className="font-mono-tabular text-2xl font-semibold text-[#4d8fb5] mt-1">
+          <div className="text-xs text-[#64748b]">Phiếu Nhập kho</div>
+          <div className="font-mono-tabular text-2xl font-semibold text-[#0284c7] mt-1">
             {totalIn}
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Phiếu Xuất kho</div>
-          <div className="font-mono-tabular text-2xl font-semibold text-[#ff7a29] mt-1">
+          <div className="text-xs text-[#64748b]">Phiếu Xuất kho</div>
+          <div className="font-mono-tabular text-2xl font-semibold text-[#0f766e] mt-1">
             {totalOut}
           </div>
         </div>
         <div className="p-4">
-          <div className="text-xs text-[#8b9098]">Đã ký xác nhận</div>
-          <div className="font-mono-tabular text-2xl font-semibold text-[#7fae7a] mt-1">
+          <div className="text-xs text-[#64748b]">Đã ký xác nhận</div>
+          <div className="font-mono-tabular text-2xl font-semibold text-[#15803d] mt-1">
             {totalSigs}
           </div>
         </div>
       </div>
 
       {/* Create Slip Form */}
-      <form onSubmit={handleSubmit} className="bg-[#171b1f] border border-[#2d333b] p-5 space-y-4">
+      <form onSubmit={handleSubmit} className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-[#ff7a29]">
+          <h3 className="text-sm font-semibold text-[#0f766e]">
             Tạo phiếu nhập / xuất kho &amp; Ký nhận online
           </h3>
           {ioType === 'out' && (
-            <label className="inline-flex items-center gap-2 text-xs text-[#c8ccd2] cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
               <input
                 type="checkbox"
                 checked={animateOutbound3D}
                 onChange={(e) => setAnimateOutbound3D(e.target.checked)}
-                className="accent-[#ff7a29]"
+                className="accent-[#0f766e]"
               />
               <span>Chạy mô phỏng xe nâng xuất pallet ra bãi 3D</span>
             </label>
@@ -492,8 +489,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
             onClick={() => setIoType('in')}
             className={`py-2.5 px-4 border text-xs font-medium text-left cursor-pointer transition-colors ${
               ioType === 'in'
-                ? 'border-[#4d8fb5] bg-[#20262d] text-[#e9e7e0]'
-                : 'border-[#2d333b] bg-[#14171a] text-[#8b9098]'
+                ? 'border-[#0284c7] bg-[#f8fafc] text-[#0f172a]'
+                : 'border-[#dbe3ec] bg-[#f8fafc] text-[#64748b]'
             }`}
           >
             Phiếu Nhập kho
@@ -503,8 +500,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
             onClick={() => setIoType('out')}
             className={`py-2.5 px-4 border text-xs font-medium text-left cursor-pointer transition-colors ${
               ioType === 'out'
-                ? 'border-[#ff7a29] bg-[#241f1c] text-[#e9e7e0]'
-                : 'border-[#2d333b] bg-[#14171a] text-[#8b9098]'
+                ? 'border-[#0f766e] bg-[#fffbeb] text-[#0f172a]'
+                : 'border-[#dbe3ec] bg-[#f8fafc] text-[#64748b]'
             }`}
           >
             Phiếu Xuất kho
@@ -513,11 +510,11 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3.5">
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Loại Container / Phương tiện</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Loại Container / Phương tiện</label>
             <select
               value={contType}
               onChange={(e) => setContType(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             >
               {CONTAINER_TYPES.map((ct) => (
                 <option key={ct.value} value={ct.value}>
@@ -527,72 +524,72 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Số xe (Đầu kéo / Xe tải)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Số xe (Đầu kéo / Xe tải)</label>
             <input
               type="text"
               value={truck}
               onChange={(e) => setTruck(e.target.value)}
               placeholder="VD: 51C-123.45"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Số container</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Số container</label>
             <input
               type="text"
               value={cont}
               onChange={(e) => setCont(e.target.value)}
               placeholder="VD: TEMU1234567"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Số seal niêm phong</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Số seal niêm phong</label>
             <input
               type="text"
               value={seal}
               onChange={(e) => setSeal(e.target.value)}
               placeholder="VD: SL-9081234"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Người giao / nhận hàng</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Người giao / nhận hàng</label>
             <input
               type="text"
               value={person}
               onChange={(e) => setPerson(e.target.value)}
               placeholder="Họ và tên"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Số CCCD</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Số CCCD</label>
             <input
               type="text"
               value={cccd}
               onChange={(e) => setCccd(e.target.value)}
               placeholder="12 số"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Ngày giờ thực hiện</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Ngày giờ thực hiện</label>
             <input
               type="datetime-local"
               value={time}
               onChange={(e) => setTime(e.target.value)}
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1">Ghi chú phiếu</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">Ghi chú phiếu</label>
             <input
               type="text"
               value={note}
               onChange={(e) => setNote(e.target.value)}
               placeholder="Ghi chú thêm về chuyến hàng"
-              className="w-full bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-2 text-xs text-[#e9e7e0]"
+              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             />
           </div>
         </div>
@@ -600,7 +597,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
         {/* Pallet Multi-Select */}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="block text-[11px] text-[#8b9098]">
+            <label className="block text-[11px] text-[#64748b]">
               Danh sách Pallet xuất / nhập chi tiết (Tự động chặn hàng Biệt trữ QC &amp; Lô hết hạn)
             </label>
             {ioType === 'out' && (
@@ -610,8 +607,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                   onClick={() => handleApplyStrategy('FIFO')}
                   className={`px-2.5 py-1 text-[11px] border font-medium cursor-pointer transition-colors ${
                     strategy === 'FIFO'
-                      ? 'border-[#ff7a29] bg-[#ff7a29] text-[#111417]'
-                      : 'border-[#33383e] bg-[#20252b] text-[#e9e7e0] hover:border-[#ff7a29]'
+                      ? 'border-[#0f766e] bg-[#0f766e] text-white'
+                      : 'border-[#cbd5e1] bg-[#f8fafc] text-[#0f172a] hover:border-[#0f766e]'
                   }`}
                 >
                   Đề xuất FIFO (Nhập trước)
@@ -621,8 +618,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                   onClick={() => handleApplyStrategy('LIFO')}
                   className={`px-2.5 py-1 text-[11px] border font-medium cursor-pointer transition-colors ${
                     strategy === 'LIFO'
-                      ? 'border-[#ff7a29] bg-[#ff7a29] text-[#111417]'
-                      : 'border-[#33383e] bg-[#20252b] text-[#e9e7e0] hover:border-[#ff7a29]'
+                      ? 'border-[#0f766e] bg-[#0f766e] text-white'
+                      : 'border-[#cbd5e1] bg-[#f8fafc] text-[#0f172a] hover:border-[#0f766e]'
                   }`}
                 >
                   Đề xuất LIFO (Mới nhất trước)
@@ -632,8 +629,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                   onClick={() => handleApplyStrategy('FEFO')}
                   className={`px-2.5 py-1 text-[11px] border font-medium cursor-pointer transition-colors ${
                     strategy === 'FEFO'
-                      ? 'border-[#ff7a29] bg-[#ff7a29] text-[#111417]'
-                      : 'border-[#33383e] bg-[#20252b] text-[#e9e7e0] hover:border-[#ff7a29]'
+                      ? 'border-[#0f766e] bg-[#0f766e] text-white'
+                      : 'border-[#cbd5e1] bg-[#f8fafc] text-[#0f172a] hover:border-[#0f766e]'
                   }`}
                 >
                   Đề xuất FEFO (Hết hạn trước)
@@ -641,14 +638,14 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
               </div>
             )}
           </div>
-          <div className="border border-[#2d333b] bg-[#14171a] p-3 space-y-2.5">
+          <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3 space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="text"
                 value={palletSearch}
                 onChange={(e) => setPalletSearch(e.target.value)}
                 placeholder="Tìm nhanh theo mã pallet, mã lô (Lot), LPN hoặc mặt hàng..."
-                className="flex-1 min-w-[200px] bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-1.5 text-xs font-mono-tabular text-[#e9e7e0]"
+                className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
               />
               <button
                 type="button"
@@ -657,7 +654,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                   const valid = visiblePalletChoices.filter((p) => !isBlockedForOutbound(p));
                   setSelectedIds(valid.map((p) => p.id));
                 }}
-                className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-xs px-3 py-1.5 text-[#c8ccd2] inline-flex items-center gap-1 cursor-pointer"
+                className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-xs px-3 py-1.5 text-[#334155] inline-flex items-center gap-1 cursor-pointer"
               >
                 <CheckSquare className="w-3.5 h-3.5" />
                 Chọn tất cả hợp lệ
@@ -669,7 +666,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                   setPdaVerifiedIds([]);
                   setPdaAlert(null);
                 }}
-                className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-xs px-3 py-1.5 text-[#c8ccd2] inline-flex items-center gap-1 cursor-pointer"
+                className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-xs px-3 py-1.5 text-[#334155] inline-flex items-center gap-1 cursor-pointer"
               >
                 <Square className="w-3.5 h-3.5" />
                 Bỏ chọn
@@ -688,10 +685,10 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                     onClick={() => toggleSelectPallet(p)}
                     className={`grid grid-cols-[24px_110px_135px_1fr_65px_95px_90px_115px] items-center gap-2 px-2.5 py-2 border text-xs font-mono-tabular transition-colors ${
                       blockedReason
-                        ? 'border-[#3a2626] bg-[#1a1314] opacity-75 cursor-not-allowed'
+                        ? 'border-[#fecaca] bg-[#fef2f2] opacity-75 cursor-not-allowed'
                         : checked
-                        ? 'border-[#ff7a29] bg-[#ff7a29]/10 cursor-pointer'
-                        : 'border-[#252a30] bg-[#191d22] hover:border-[#3c434d] cursor-pointer'
+                        ? 'border-[#0f766e] bg-[#0f766e]/10 cursor-pointer'
+                        : 'border-[#e2e8f0] bg-[#f1f5f9] hover:border-[#cbd5e1] cursor-pointer'
                     }`}
                   >
                     <input
@@ -699,24 +696,24 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                       checked={checked}
                       disabled={!!blockedReason}
                       onChange={() => {}}
-                      className="accent-[#ff7a29] pointer-events-none"
+                      className="accent-[#0f766e] pointer-events-none"
                     />
-                    <span className="font-semibold text-[#ff7a29] flex items-center gap-1">
-                      {blockedReason && <Lock className="w-3 h-3 text-[#e07a7a] shrink-0" />}
+                    <span className="font-semibold text-[#0f766e] flex items-center gap-1">
+                      {blockedReason && <Lock className="w-3 h-3 text-[#b91c1c] shrink-0" />}
                       {p.code}
                     </span>
-                    <span className="text-[11px] text-[#8b9098] truncate">
+                    <span className="text-[11px] text-[#64748b] truncate">
                       {p.lotNumber || '—'} · {fmtDate(p.expiry)}
                     </span>
-                    <span className="font-sans text-[#e9e7e0] truncate">
+                    <span className="font-sans text-[#0f172a] truncate">
                       {p.name}
                       {blockedReason && (
-                        <span className="ml-2 text-[11px] text-[#e07a7a] font-medium">
+                        <span className="ml-2 text-[11px] text-[#b91c1c] font-medium">
                           [{blockedReason}]
                         </span>
                       )}
                       {verified && !blockedReason && (
-                        <span className="ml-2 text-[11px] text-[#7fae7a] font-medium">
+                        <span className="ml-2 text-[11px] text-[#15803d] font-medium">
                           [PDA OK]
                         </span>
                       )}
@@ -724,28 +721,28 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                     <span
                       className={`text-[11px] font-semibold ${
                         pAbc === 'A'
-                          ? 'text-[#ff7a29]'
+                          ? 'text-[#0f766e]'
                           : pAbc === 'B'
-                          ? 'text-[#4d8fb5]'
-                          : 'text-[#8b9098]'
+                          ? 'text-[#0284c7]'
+                          : 'text-[#64748b]'
                       }`}
                     >
                       {pAbc ? `Nhóm ${pAbc}` : '—'}
                     </span>
-                    <span className="text-[#8b9098]">
+                    <span className="text-[#64748b]">
                       {p.qty} {p.unit}
                     </span>
-                    <span className="text-[#8b9098]">
+                    <span className="text-[#64748b]">
                       {(p.qty * (p.unitWeight || 0)).toLocaleString('vi-VN')} kg
                     </span>
-                    <span className="text-right text-[#e9e7e0]">
+                    <span className="text-right text-[#0f172a]">
                       {fmtVND(p.qty * (p.price || 0))}
                     </span>
                   </div>
                 );
               })}
               {visiblePalletChoices.length === 0 && (
-                <div className="py-4 text-center text-xs text-[#8b9098]">
+                <div className="py-4 text-center text-xs text-[#64748b]">
                   Không có pallet khả dụng trong kho.
                 </div>
               )}
@@ -753,14 +750,14 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
           </div>
 
           {ioType === 'out' && selectedPallets.length > 0 && (
-            <div className="border border-[#2d333b] bg-[#12161a] p-3.5 space-y-2.5">
+            <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-medium text-[#ff7a29]">
+                <div className="flex items-center gap-2 text-xs font-medium text-[#0f766e]">
                   <ScanBarcode className="w-4 h-4" />
                   <span>Bước 8 (SOP-WMS-01): Quét PDA xác nhận chống xuất nhầm lô</span>
                 </div>
-                <span className="text-[11px] font-mono-tabular text-[#8b9098]">
-                  Đã xác nhận: <b className="text-[#e9e7e0]">{pdaVerifiedIds.length}/{selectedPallets.length}</b> pallet
+                <span className="text-[11px] font-mono-tabular text-[#64748b]">
+                  Đã xác nhận: <b className="text-[#0f172a]">{pdaVerifiedIds.length}/{selectedPallets.length}</b> pallet
                 </span>
               </div>
 
@@ -776,19 +773,19 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                     }
                   }}
                   placeholder="Quét mã LPN / Pallet / Lot trên thiết bị PDA..."
-                  className="flex-1 min-w-[220px] bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-2.5 py-1.5 text-xs font-mono-tabular text-[#e9e7e0]"
+                  className="flex-1 min-w-[220px] bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                 />
                 <button
                   type="button"
                   onClick={() => handlePdaVerifyScan()}
-                  className="bg-[#ff7a29] hover:bg-[#ff8f47] text-[#111417] font-semibold px-3 py-1.5 text-xs cursor-pointer"
+                  className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-3 py-1.5 text-xs cursor-pointer"
                 >
                   Kiểm tra PDA
                 </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                <span className="text-[#8b9098]">Quét nhanh tem LPN đã chọn:</span>
+                <span className="text-[#64748b]">Quét nhanh tem LPN đã chọn:</span>
                 {selectedPallets.map((sp) => {
                   const ok = pdaVerifiedIds.includes(sp.id);
                   return (
@@ -798,8 +795,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                       onClick={() => handlePdaVerifyScan(sp.lpnCode || sp.code)}
                       className={`px-2 py-1 border font-mono-tabular inline-flex items-center gap-1 cursor-pointer ${
                         ok
-                          ? 'border-[#5ca46c] bg-[#5ca46c]/15 text-[#7fae7a]'
-                          : 'border-[#33383e] bg-[#1e2329] text-[#c8ccd2] hover:border-[#ff7a29]'
+                          ? 'border-[#16a34a] bg-[#16a34a]/15 text-[#15803d]'
+                          : 'border-[#cbd5e1] bg-[#f1f5f9] text-[#334155] hover:border-[#0f766e]'
                       }`}
                     >
                       {ok ? <CheckCircle2 className="w-3 h-3" /> : <ScanBarcode className="w-3 h-3" />}
@@ -813,8 +810,8 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                 <div
                   className={`flex items-center gap-2 px-3 py-2 text-xs border ${
                     pdaAlert.kind === 'ok'
-                      ? 'border-[#5ca46c]/50 bg-[#5ca46c]/10 text-[#7fae7a]'
-                      : 'border-[#c94f4f]/60 bg-[#c94f4f]/15 text-[#e07a7a]'
+                      ? 'border-[#16a34a]/50 bg-[#16a34a]/10 text-[#15803d]'
+                      : 'border-[#dc2626]/60 bg-[#dc2626]/15 text-[#b91c1c]'
                   }`}
                 >
                   {pdaAlert.kind === 'ok' ? (
@@ -828,18 +825,18 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
             </div>
           )}
 
-          <div className="flex flex-wrap gap-6 bg-[#ff7a29]/[0.06] border border-[#ff7a29]/25 px-3.5 py-2 text-xs text-[#c8ccd2] font-mono-tabular">
+          <div className="flex flex-wrap gap-6 bg-[#0f766e]/[0.06] border border-[#0f766e]/25 px-3.5 py-2 text-xs text-[#334155] font-mono-tabular">
             <span>
-              Đã chọn: <b className="text-[#ff7a29]">{selectedPallets.length}</b> pallet
+              Đã chọn: <b className="text-[#0f766e]">{selectedPallets.length}</b> pallet
             </span>
             <span>
-              Tổng số lượng: <b className="text-[#e9e7e0]">{calcQty.toLocaleString('vi-VN')}</b>
+              Tổng số lượng: <b className="text-[#0f172a]">{calcQty.toLocaleString('vi-VN')}</b>
             </span>
             <span>
-              Tổng trọng lượng: <b className="text-[#e9e7e0]">{calcWgt.toLocaleString('vi-VN')} kg</b>
+              Tổng trọng lượng: <b className="text-[#0f172a]">{calcWgt.toLocaleString('vi-VN')} kg</b>
             </span>
             <span>
-              Tổng trị giá: <b className="text-[#ff7a29]">{fmtVND(calcVal)}</b>
+              Tổng trị giá: <b className="text-[#0f766e]">{fmtVND(calcVal)}</b>
             </span>
           </div>
         </div>
@@ -847,26 +844,26 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
         {/* E-Signature + Photos */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2">
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1.5">
-              Ký xác nhận online (Chữ ký nét trắng)
+            <label className="block text-[11px] text-[#64748b] mb-1.5">
+              Ký xác nhận online (Chữ ký nét mực đen)
             </label>
-            <div className="border border-dashed border-[#3a4048] bg-[#0f1215] p-3 inline-block max-w-full">
+            <div className="border border-dashed border-[#cbd5e1] bg-[#f8fafc] p-3 inline-block max-w-full">
               <canvas
                 ref={sigCanvasRef}
                 width={460}
                 height={150}
-                className="bg-[#111316] border border-[#2d333b] cursor-crosshair touch-none max-w-full block"
+                className="bg-white border border-[#dbe3ec] cursor-crosshair touch-none max-w-full block"
               />
               <div className="flex items-center gap-3 mt-2">
                 <button
                   type="button"
                   onClick={clearSignature}
-                  className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-xs px-2.5 py-1 text-[#c8ccd2] inline-flex items-center gap-1 cursor-pointer"
+                  className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-xs px-2.5 py-1 text-[#334155] inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Eraser className="w-3.5 h-3.5" />
                   Xóa chữ ký vẽ lại
                 </button>
-                <span className="text-[11px] text-[#8b9098]">
+                <span className="text-[11px] text-[#64748b]">
                   Dùng chuột hoặc cảm ứng ngón tay để ký
                 </span>
               </div>
@@ -874,12 +871,12 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8b9098] mb-1.5">
+            <label className="block text-[11px] text-[#64748b] mb-1.5">
               Ảnh chụp tình trạng seal &amp; hàng hóa
             </label>
             <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex items-center gap-1.5 bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] px-3 py-2 text-xs text-[#c8ccd2] cursor-pointer">
-                <Plus className="w-3.5 h-3.5 text-[#ff7a29]" />
+              <label className="inline-flex items-center gap-1.5 bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] px-3 py-2 text-xs text-[#334155] cursor-pointer">
+                <Plus className="w-3.5 h-3.5 text-[#0f766e]" />
                 <span>Tải ảnh hiện trường</span>
                 <input
                   type="file"
@@ -897,12 +894,12 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                     alt={ph.name}
                     referrerPolicy="no-referrer"
                     onClick={() => onOpenImage(ph.dataUrl)}
-                    className="w-14 h-14 object-cover border border-[#33383e] cursor-pointer"
+                    className="w-14 h-14 object-cover border border-[#cbd5e1] cursor-pointer"
                   />
                   <button
                     type="button"
                     onClick={() => setPhotos((prev) => prev.filter((_, i) => i !== idx))}
-                    className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#c94f4f] text-white text-[10px] flex items-center justify-center cursor-pointer"
+                    className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-[#dc2626] text-white text-[10px] flex items-center justify-center cursor-pointer"
                   >
                     ×
                   </button>
@@ -915,7 +912,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <button
             type="submit"
-            className="bg-[#ff7a29] hover:bg-[#ff8f47] text-[#111417] font-semibold px-5 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-5 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Truck className="w-4 h-4" />
             Lưu phiếu giao nhận &amp; Chữ ký
@@ -923,7 +920,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
           <button
             type="button"
             onClick={resetForm}
-            className="bg-[#20252b] hover:bg-[#2a3038] border border-[#33383e] text-[#c8ccd2] px-4 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-4 py-2 text-xs inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Làm mới form
@@ -931,7 +928,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
           {formMsg && (
             <span
               className={`text-xs inline-flex items-center gap-1.5 ${
-                formMsg.kind === 'ok' ? 'text-[#7fae7a]' : 'text-[#e8b84b]'
+                formMsg.kind === 'ok' ? 'text-[#15803d]' : 'text-[#b45309]'
               }`}
             >
               {formMsg.kind === 'err' && <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
@@ -942,9 +939,9 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
       </form>
 
       {/* Slip History */}
-      <div className="bg-[#171b1f] border border-[#2d333b] p-5 space-y-4">
+      <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-[#ff7a29]">
+          <h3 className="text-sm font-semibold text-[#0f766e]">
             Lịch sử phiếu nhập / xuất &amp; Ký nhận
           </h3>
           <div className="flex flex-wrap items-center gap-2.5 flex-1 max-w-xl justify-end">
@@ -953,12 +950,12 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
               value={historySearch}
               onChange={(e) => setHistorySearch(e.target.value)}
               placeholder="Tìm số xe, số cont, mã pallet, tên người ký..."
-              className="flex-1 min-w-[200px] bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-3 py-1.5 text-xs font-mono-tabular text-[#e9e7e0]"
+              className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-3 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
             />
             <select
               value={historyFilter}
               onChange={(e) => setHistoryFilter(e.target.value as typeof historyFilter)}
-              className="bg-[#20252b] border border-[#33383e] focus:border-[#ff7a29] focus:outline-none px-3 py-1.5 text-xs text-[#e9e7e0]"
+              className="bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-3 py-1.5 text-xs text-[#0f172a]"
             >
               <option value="all">Tất cả phiếu</option>
               <option value="in">Chỉ nhập kho</option>
@@ -971,7 +968,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
           {filteredRecords.map((r) => (
             <div
               key={r.id}
-              className="bg-[#1b2025] border border-[#2d333b] p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-4"
+              className="bg-[#f1f5f9] border border-[#dbe3ec] p-4 flex flex-col md:flex-row items-start md:items-center justify-between gap-4"
             >
               <div className="flex gap-2 shrink-0">
                 {r.photos.length > 0 ? (
@@ -982,46 +979,46 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                       alt={ph.name}
                       referrerPolicy="no-referrer"
                       onClick={() => onOpenImage(ph.dataUrl)}
-                      className="w-12 h-12 object-cover border border-[#33383e] cursor-pointer"
+                      className="w-12 h-12 object-cover border border-[#cbd5e1] cursor-pointer"
                     />
                   ))
                 ) : (
-                  <div className="w-12 h-12 border border-dashed border-[#33383e] flex items-center justify-center text-[10px] text-[#8b9098] text-center">
+                  <div className="w-12 h-12 border border-dashed border-[#cbd5e1] flex items-center justify-center text-[10px] text-[#64748b] text-center">
                     Không ảnh
                   </div>
                 )}
               </div>
 
-              <div className="flex-1 text-xs text-[#9aa0a8] space-y-1">
+              <div className="flex-1 text-xs text-[#475569] space-y-1">
                 <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
                   <span
                     className={`font-semibold ${
-                      r.type === 'in' ? 'text-[#4d8fb5]' : 'text-[#ff7a29]'
+                      r.type === 'in' ? 'text-[#0284c7]' : 'text-[#0f766e]'
                     }`}
                   >
                     {r.type === 'in' ? 'Nhập kho' : 'Xuất kho'}
                     {r.strategy ? ` (${r.strategy})` : ''}
                   </span>
                   <span>·</span>
-                  <span className="text-[#e9e7e0]">{r.time ? r.time.replace('T', ' ') : '—'}</span>
+                  <span className="text-[#0f172a]">{r.time ? r.time.replace('T', ' ') : '—'}</span>
                   <span>·</span>
-                  <span className="text-[#e8b84b]">{r.contType}</span>
+                  <span className="text-[#b45309]">{r.contType}</span>
                 </div>
                 <div className="font-mono-tabular">
-                  Xe: <b className="text-[#e9e7e0]">{r.truck || '—'}</b> · Cont:{' '}
-                  <b className="text-[#e9e7e0]">{r.cont || '—'}</b> · Seal:{' '}
-                  <b className="text-[#e9e7e0]">{r.seal || '—'}</b>
+                  Xe: <b className="text-[#0f172a]">{r.truck || '—'}</b> · Cont:{' '}
+                  <b className="text-[#0f172a]">{r.cont || '—'}</b> · Seal:{' '}
+                  <b className="text-[#0f172a]">{r.seal || '—'}</b>
                 </div>
                 <div>
-                  Người ký: <b className="text-[#e9e7e0]">{r.person}</b> (CCCD:{' '}
+                  Người ký: <b className="text-[#0f172a]">{r.person}</b> (CCCD:{' '}
                   <span className="font-mono-tabular">{r.cccd || '—'}</span>)
                 </div>
                 <div className="font-mono-tabular">
-                  Tổng trị giá: <b className="text-[#ff7a29]">{fmtVND(r.totalVal)}</b> · Tổng KL:{' '}
-                  <b className="text-[#e9e7e0]">{(r.totalWgt || 0).toLocaleString('vi-VN')} kg</b>
+                  Tổng trị giá: <b className="text-[#0f766e]">{fmtVND(r.totalVal)}</b> · Tổng KL:{' '}
+                  <b className="text-[#0f172a]">{(r.totalWgt || 0).toLocaleString('vi-VN')} kg</b>
                 </div>
                 {r.palletsInfo.length > 0 && (
-                  <div className="font-mono-tabular text-[#c8ccd2]">
+                  <div className="font-mono-tabular text-[#334155]">
                     Pallet ({r.totalPallets}):{' '}
                     {r.palletsInfo
                       .map((p) => (p.lotNumber ? `${p.code} [${p.lotNumber}]` : p.code))
@@ -1033,13 +1030,13 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
 
               {r.signature && (
                 <div className="shrink-0">
-                  <div className="text-[10px] text-[#8b9098] mb-1">Chữ ký xác nhận</div>
+                  <div className="text-[10px] text-[#64748b] mb-1">Chữ ký xác nhận</div>
                   <img
                     src={r.signature}
                     alt="Chữ ký"
                     referrerPolicy="no-referrer"
                     onClick={() => onOpenImage(r.signature!)}
-                    className="h-12 border border-[#33383e] bg-[#0c0e10] cursor-pointer"
+                    className="h-12 border border-[#cbd5e1] bg-white cursor-pointer"
                   />
                 </div>
               )}
@@ -1047,7 +1044,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
               <button
                 type="button"
                 onClick={() => onDeleteIoRecord(r.id)}
-                className="bg-[#c94f4f]/15 hover:bg-[#c94f4f] border border-[#c94f4f]/40 text-[#e07a7a] hover:text-white px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer shrink-0"
+                className="bg-[#dc2626]/15 hover:bg-[#dc2626] border border-[#dc2626]/40 text-[#b91c1c] hover:text-white px-2.5 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Xóa
@@ -1056,7 +1053,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
           ))}
 
           {filteredRecords.length === 0 && (
-            <div className="p-8 text-center text-xs text-[#8b9098]">
+            <div className="p-8 text-center text-xs text-[#64748b]">
               Chưa có phiếu nhập/xuất nào.
             </div>
           )}
