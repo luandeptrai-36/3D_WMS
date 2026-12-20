@@ -155,6 +155,11 @@ export default function App() {
     id: string;
     text: string;
   } | null>(null);
+  const [lastCreatedPalletBatch, setLastCreatedPalletBatch] = useState<{
+    ids: string[];
+    skuCode: string;
+    createdAt: number;
+  } | null>(null);
   const [zones, setZones] = useState<Record<WarehouseZoneId, ZoneStore>>(loadAllZones);
 
   const [highlightedSlot, setHighlightedSlot] = useState<number | null>(null);
@@ -273,6 +278,7 @@ export default function App() {
       putAwayReturnTimerRef.current = null;
     }
     setPutAwayReturnNotice(null);
+    setLastCreatedPalletBatch(null);
     setZoneId(nextZone);
     setHighlightedSlot(null);
     setHighlightedLabel(null);
@@ -285,6 +291,10 @@ export default function App() {
 
   const clearPutAwayReturnNotice = useCallback(() => {
     setPutAwayReturnNotice(null);
+  }, []);
+
+  const clearLastCreatedPalletBatch = useCallback(() => {
+    setLastCreatedPalletBatch(null);
   }, []);
 
   const layout = useMemo(() => computeLayout(params), [params]);
@@ -986,7 +996,11 @@ export default function App() {
     });
   }, [pallets, moveQueue.length, zoneId, zoneMeta.label, syncZoneLayout]);
 
-  const handleAddPallets = (newPallets: PalletRecord[], animateInbound: boolean) => {
+  const handleAddPallets = (
+    newPallets: PalletRecord[],
+    animateInbound: boolean,
+    options?: { redirectToWms?: boolean }
+  ) => {
     const currentPallets = zonesRef.current[zoneId].pallets;
     let finalNew: PalletRecord[];
 
@@ -1045,7 +1059,19 @@ export default function App() {
 
     if (animateInbound && inboundCommands.length > 0) {
       inboundCommands.forEach((cmd) => enqueueMove(cmd));
-      setActiveTab('warehouse');
+      if (!options?.redirectToWms) {
+        setActiveTab('warehouse');
+      }
+    }
+
+    if (options?.redirectToWms && finalNew.length > 0) {
+      setLastCreatedPalletBatch({
+        ids: finalNew.map((p) => p.id),
+        skuCode: finalNew[0]?.skuCode || finalNew[0]?.name || '',
+        createdAt: Date.now(),
+      });
+      setWmsSubTab('asn');
+      setActiveTab('wms');
     }
   };
 
@@ -1608,6 +1634,8 @@ export default function App() {
           onSubTabChange={setWmsSubTab}
           putAwayReturnNotice={putAwayReturnNotice}
           onClearPutAwayReturnNotice={clearPutAwayReturnNotice}
+          recentPalletBatch={lastCreatedPalletBatch}
+          onClearRecentPalletBatch={clearLastCreatedPalletBatch}
           onAddAsn={handleAddAsn}
           onUpdateAsn={handleUpdateAsn}
           onFinalizeAsnToPallets={handleFinalizeAsnToPallets}

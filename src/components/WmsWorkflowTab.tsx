@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AsnRecord,
   CycleCountTask,
@@ -53,6 +53,21 @@ import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
 
 export type WmsSubTab = 'asn' | 'qc_lpn' | 'putaway' | 'cycle' | 'trace_sop';
 
+export interface RecentPalletBatch {
+  ids: string[];
+  skuCode: string;
+  createdAt: number;
+}
+
+interface PalletProductOption {
+  key: string;
+  representative: PalletRecord;
+  palletCount: number;
+  totalQty: number;
+  maxCreatedAtMs: number;
+  isRecent: boolean;
+}
+
 interface WmsWorkflowTabProps {
   zoneId: WarehouseZoneId;
   pallets: PalletRecord[];
@@ -65,6 +80,8 @@ interface WmsWorkflowTabProps {
   onSubTabChange?: (next: WmsSubTab) => void;
   putAwayReturnNotice?: { id: string; text: string } | null;
   onClearPutAwayReturnNotice?: () => void;
+  recentPalletBatch?: RecentPalletBatch | null;
+  onClearRecentPalletBatch?: () => void;
   onAddAsn: (asn: AsnRecord) => void;
   onUpdateAsn: (asn: AsnRecord) => void;
   onFinalizeAsnToPallets: (asn: AsnRecord, createdPallets: PalletRecord[]) => void;
@@ -93,6 +110,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   onSubTabChange,
   putAwayReturnNotice,
   onClearPutAwayReturnNotice,
+  recentPalletBatch,
+  onClearRecentPalletBatch,
   onAddAsn,
   onUpdateAsn,
   onFinalizeAsnToPallets,
@@ -144,7 +163,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const [truckPlate, setTruckPlate] = useState('');
   const [sealCode, setSealCode] = useState('');
   const [asnMsg, setAsnMsg] = useState<string | null>(null);
-  const [gs1GeneratedTick, setGs1GeneratedTick] = useState(0);
+  const [selectedProductKey, setSelectedProductKey] = useState<string>('');
+  const lastAppliedBatchTsRef = useRef<number | null>(null);
 
   // Step 2-4 Active ASN Selection
   const [activeAsnId, setActiveAsnId] = useState<string | null>(asns[0]?.id ?? null);
@@ -177,26 +197,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     [pallets, asns]
   );
 
-  useEffect(() => {
-    const defCat = defaultCategoryForZone(zoneId);
-    const today = todayISO();
-    const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
-    setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
-    setDock(WAREHOUSE_ZONES[zoneId].label);
-    setCategory(defCat);
-    setProductGroup(defCat);
-    setAsnCode(generateStandardLotCode(defCat, today, seq));
-    setSkuCode(`${defCat}-SP-001`);
-    setActiveAsnId(asns[0]?.id ?? null);
-    setSelectedPutAwayId(null);
-    setPickRow('');
-    setPickCol('');
-    setPickLvl('');
-    setScanSlotInput('');
-    setPutAwayFeedback(null);
-    setPdaScanFeedback(null);
-  }, [zoneId]);
-
   const existingSkus = useMemo(() => {
     const list: string[] = [];
     pallets.forEach((p) => {
@@ -208,24 +208,158 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     return list;
   }, [pallets, asns]);
 
-  const step1LotPreview = useMemo(() => {
-    const effGroup = (productGroup.trim() || deriveProductGroup(itemName || category)).toUpperCase();
-    const mfg = todayISO();
-    const seq = nextLotSequenceForDay(existingLotRecords, effGroup, mfg);
-    return generateStandardLotCode(effGroup, mfg, seq);
-  }, [productGroup, itemName, category, existingLotRecords]);
+  const palletProductOptions = useMemo<PalletProductOption[]>(() => {
+    const recentIds = new Set(recentPalletBatch?.ids || []);
+    const map = new Map<string, PalletRecord[]>();
+    pallets.forEach((p) => {
+      if (palletStatus(p).out && !recentIds.has(p.id)) return;
+      const key =
+        (p.skuCode || '').trim().toUpperCase() || p.name.trim().toLowerCase();
+      if (!key) return;
+      const list = map.get(key) || [];
+      list.push(p);
+      map.set(key, list);
+    });
 
-  const step1Gs1Payload = useMemo(
-    () =>
-      buildGs1128Payload({
-        skuCode: skuCode.trim() || generateSkuCode(category, itemName || 'SP', existingSkus),
-        categoryCode: category,
-        lotNumber: asnCode.trim() || step1LotPreview,
-        expiryDate: plannedExpiry,
-        itemName,
-      }),
-    [skuCode, category, itemName, existingSkus, asnCode, step1LotPreview, plannedExpiry, gs1GeneratedTick]
-  );
+    const options: PalletProductOption[] = [];
+    map.forEach((items, key) => {
+      let representative = items[items.length - 1];
+      let maxCreatedAtMs = 0;
+      let totalQty = 0;
+      let isRecent = false;
+      items.forEach((item) => {
+        totalQty += item.qty;
+        const ts = typeof item.createdAtMs === 'number' ? item.createdAtMs : 0;
+        if (ts >= maxCreatedAtMs) {
+          maxCreatedAtMs = ts;
+          representative = item;
+        }
+        if (recentIds.has(item.id)) {
+          isRecent = true;
+        }
+      });
+      options.push({
+        key,
+        representative,
+        palletCount: items.length,
+        totalQty,
+        maxCreatedAtMs,
+        isRecent,
+      });
+    });
+
+    options.sort((a, b) => {
+      if (a.isRecent !== b.isRecent) return a.isRecent ? -1 : 1;
+      return b.maxCreatedAtMs - a.maxCreatedAtMs;
+    });
+    return options;
+  }, [pallets, zoneId, recentPalletBatch]);
+
+  const recentBannerInfo = useMemo(() => {
+    if (!recentPalletBatch || recentPalletBatch.ids.length === 0) return null;
+    const idSet = new Set(recentPalletBatch.ids);
+    const matched = pallets.filter((p) => idSet.has(p.id));
+    if (matched.length === 0) return null;
+    return {
+      count: matched.length,
+      itemName: matched[0].name,
+      sku: matched[0].skuCode || recentPalletBatch.skuCode || '—',
+    };
+  }, [pallets, recentPalletBatch]);
+
+  const applyProductOptionToStep1 = (opt: PalletProductOption) => {
+    const rep = opt.representative;
+    const nextCat = rep.category || defaultCategoryForZone(zoneId);
+    const nextGroup = (rep.productGroup || deriveProductGroup(rep.name || nextCat)).toUpperCase();
+    const today = todayISO();
+    const nextSeq = nextLotSequenceForDay(existingLotRecords, nextGroup, today);
+    const effSku = rep.skuCode || generateSkuCode(nextCat, rep.name || 'SP', existingSkus);
+
+    setCategory(nextCat);
+    setProductGroup(nextGroup);
+    setSkuCode(effSku);
+    setItemName(rep.name);
+    setUnit(rep.unit || 'thùng');
+    setUnitWeight(String(rep.unitWeight ?? 0));
+    setPrice(String(rep.price ?? 0));
+    setPlannedExpiry(rep.expiry || '');
+    setStorageType(
+      rep.storageType ||
+        (zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal')
+    );
+    setSupplier(rep.company || rep.delivererName || '');
+    setExpectedQty(String(Math.max(1, opt.totalQty)));
+    setPalletCount(String(Math.max(1, opt.palletCount)));
+    setAsnCode(generateStandardLotCode(nextGroup, today, nextSeq));
+    setAsnMsg(null);
+  };
+
+  const resetStep1FormManual = () => {
+    const defCat = defaultCategoryForZone(zoneId);
+    const today = todayISO();
+    const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
+    setCategory(defCat);
+    setProductGroup(defCat);
+    setSkuCode(`${defCat}-SP-001`);
+    setItemName('');
+    setSupplier('');
+    setPlannedExpiry('');
+    setExpectedQty('120');
+    setPalletCount('2');
+    setUnit('thùng');
+    setUnitWeight('8');
+    setPrice('180000');
+    setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
+    setAsnCode(generateStandardLotCode(defCat, today, seq));
+    setAsnMsg(null);
+  };
+
+  const handleSelectProductFromManager = (nextKey: string) => {
+    setSelectedProductKey(nextKey);
+    if (!nextKey) {
+      resetStep1FormManual();
+      return;
+    }
+    const found = palletProductOptions.find((o) => o.key === nextKey);
+    if (found) {
+      applyProductOptionToStep1(found);
+    }
+  };
+
+  useEffect(() => {
+    const defCat = defaultCategoryForZone(zoneId);
+    const today = todayISO();
+    const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
+    setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
+    setDock(WAREHOUSE_ZONES[zoneId].label);
+    setCategory(defCat);
+    setProductGroup(defCat);
+    setAsnCode(generateStandardLotCode(defCat, today, seq));
+    setSkuCode(`${defCat}-SP-001`);
+    setSelectedProductKey('');
+    lastAppliedBatchTsRef.current = null;
+    setActiveAsnId(asns[0]?.id ?? null);
+    setSelectedPutAwayId(null);
+    setPickRow('');
+    setPickCol('');
+    setPickLvl('');
+    setScanSlotInput('');
+    setPutAwayFeedback(null);
+    setPdaScanFeedback(null);
+  }, [zoneId]);
+
+  useEffect(() => {
+    if (!recentPalletBatch) {
+      lastAppliedBatchTsRef.current = null;
+      return;
+    }
+    if (lastAppliedBatchTsRef.current === recentPalletBatch.createdAt) return;
+    const recentOpt = palletProductOptions.find((o) => o.isRecent);
+    if (!recentOpt) return;
+    lastAppliedBatchTsRef.current = recentPalletBatch.createdAt;
+    setSelectedProductKey(recentOpt.key);
+    applyProductOptionToStep1(recentOpt);
+  }, [recentPalletBatch, palletProductOptions]);
 
   const handleGenerateSku = (nextCat?: string, nextName?: string) => {
     const catToUse = nextCat || category;
@@ -236,15 +370,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       setProductGroup(deriveProductGroup(nameToUse || catToUse));
     }
     return generated;
-  };
-
-  const handleGenerateGs1Barcode = () => {
-    const effSku = skuCode.trim() || handleGenerateSku();
-    if (!asnCode.trim()) {
-      setAsnCode(step1LotPreview);
-    }
-    setGs1GeneratedTick((t) => t + 1);
-    setAsnMsg(`Đã sinh mã GS1-128 cho SKU ${effSku}: ${step1Gs1Payload.hri}`);
   };
 
   const handleCreateAsn = (e: React.FormEvent) => {
@@ -322,6 +447,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     setPlannedExpiry('');
     setTruckPlate('');
     setSealCode('');
+    setSelectedProductKey('');
     setAsnMsg(
       `Đã tạo lô ${effLot} · SKU ${effSku} · GS1-128: ${gs1.hri}`
     );
@@ -866,6 +992,29 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       {/* ===================== SUB-TAB 1: ASN & RECEIVING ===================== */}
       {subTab === 'asn' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {recentBannerInfo && (
+            <div className="lg:col-span-12 bg-[#ecfdf5] border border-[#a7f3d0] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-[#065f46] font-medium">
+                <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+                <span>
+                  Vừa tạo <strong>{recentBannerInfo.count}</strong> pallet{' '}
+                  <strong>{recentBannerInfo.itemName}</strong> (SKU{' '}
+                  <span className="font-mono-tabular">{recentBannerInfo.sku}</span>) ở Quản lý
+                  Pallet. Hãy chọn/điền thông tin để chạy quy trình WMS.
+                </span>
+              </div>
+              {onClearRecentPalletBatch && (
+                <button
+                  type="button"
+                  onClick={onClearRecentPalletBatch}
+                  className="px-2.5 py-1 rounded border border-[#a7f3d0] bg-white hover:bg-[#f0fdf4] text-[11px] font-semibold text-[#065f46] cursor-pointer"
+                >
+                  Đóng
+                </button>
+              )}
+            </div>
+          )}
+
           <form
             onSubmit={handleCreateAsn}
             className="lg:col-span-5 bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4"
@@ -873,6 +1022,27 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
             <h3 className="text-sm font-semibold text-[#0f766e]">
               Bước 1: Khởi tạo thông báo nhập hàng trước (ASN / PO)
             </h3>
+
+            <div className="bg-[#f8fafc] border border-[#dbe3ec] rounded-lg p-3">
+              <label className="block text-[11px] font-medium text-[#0f766e] mb-1">
+                Chọn sản phẩm từ Quản lý Pallet
+              </label>
+              <select
+                value={selectedProductKey}
+                onChange={(e) => handleSelectProductFromManager(e.target.value)}
+                className="w-full bg-white border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
+              >
+                <option value="">-- Nhập sản phẩm mới --</option>
+                {palletProductOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.representative.name} · SKU {opt.representative.skuCode || '—'} · Lô{' '}
+                    {opt.representative.lotNumber || '—'} · {opt.palletCount} pallet (
+                    {opt.totalQty.toLocaleString('vi-VN')} {opt.representative.unit || 'thùng'})
+                    {opt.isRecent ? ' · Mới tạo' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -1057,28 +1227,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                 />
               </div>
-            </div>
-
-            <div className="bg-[#f8fafc] border border-[#dbe3ec] rounded-lg p-3 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-[#0f766e]">
-                  Barcode chuẩn GS1-128 (FNC1 + Code 128C/B + Mod-103)
-                </span>
-                <button
-                  type="button"
-                  onClick={handleGenerateGs1Barcode}
-                  className="bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-2.5 py-1 rounded text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <ScanBarcode className="w-3.5 h-3.5" />
-                  Sinh GS1-128
-                </button>
-              </div>
-              <Gs1BarcodeSvg
-                payload={step1Gs1Payload}
-                skuCode={skuCode}
-                showBreakdown
-                showDownload
-              />
             </div>
 
             <div className="bg-[#f8fafc] border border-[#e2e8f0] p-3 text-xs font-mono-tabular text-[#475569] flex justify-between">

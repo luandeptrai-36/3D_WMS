@@ -13,16 +13,12 @@ import {
   WAREHOUSE_ZONES,
   comparePalletsByRule,
   computeAbcClassification,
-  daysBetween,
   deriveProductGroup,
   fileToDataURLCompressed,
-  fmtDate,
   fmtVND,
   generateStandardLotCode,
-  locLabel,
   nextLotSequenceForDay,
   palletStatus,
-  slotIndexToRCL,
   todayISO,
 } from '../utils/warehouseMath';
 import {
@@ -51,7 +47,11 @@ interface PalletManagerTabProps {
   pallets: PalletRecord[];
   layout: WarehouseLayout;
   slotAssignments: Map<string, number>;
-  onAddPallets: (newPallets: PalletRecord[], animateInbound: boolean) => void;
+  onAddPallets: (
+    newPallets: PalletRecord[],
+    animateInbound: boolean,
+    options?: { redirectToWms?: boolean }
+  ) => void;
   onUpdatePallet: (updated: PalletRecord) => void;
   onDeletePallet: (id: string) => void;
   onOpenDetail: (id: string) => void;
@@ -469,7 +469,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       });
     }
 
-    onAddPallets(created, animateInboundOnAdd && !dateOut);
+    onAddPallets(created, animateInboundOnAdd && !dateOut, { redirectToWms: true });
     resetForm();
     setFormMsg({
       text:
@@ -1142,44 +1142,13 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             <thead>
               <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Mã pallet / LPN</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">SKU / Phân loại</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Mã lô (Lot)</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">ABC</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Vị trí 3D</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Tên sản phẩm</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Ngày vào</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">SL</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">Thành tiền</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Hạn SD</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">Tồn kho</th>
-                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">Trọng lượng</th>
-                <th className="py-2.5 px-3 font-medium whitespace-nowrap">Trạng thái QC</th>
                 <th className="py-2.5 px-3 font-medium whitespace-nowrap">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#e2e8f0]">
               {filteredList.map((p) => {
-                const weight = (p.qty || 0) * (p.unitWeight || 0);
-                const amount = (p.qty || 0) * (p.price || 0);
-                const days = daysBetween(p.dateIn, p.dateOut || null);
                 const st = palletStatus(p);
-                const sIdx = slotAssignments.get(p.id);
-                const locStr =
-                  !st.out && typeof sIdx === 'number' && layout.total > 0
-                    ? (() => {
-                        const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-                        return locLabel(row, col, lvl, zoneId);
-                      })()
-                    : '—';
-                const pAbc = abcResult.classMap.get(p.id);
-
-                const statusParts: string[] = [st.out ? 'Đã xuất' : 'Đang tồn'];
-                if (!st.out) {
-                  if (st.effectiveQc === 'locked') statusParts.push('Khóa hết hạn');
-                  else if (st.effectiveQc === 'quarantine') statusParts.push('Biệt trữ QC');
-                  else if (st.expiryState === 'expiring') statusParts.push('Cận hạn');
-                  else statusParts.push('Đạt chuẩn');
-                }
 
                 return (
                   <tr key={p.id} className="hover:bg-[#0f766e]/[0.04]">
@@ -1194,85 +1163,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         <div className="text-[10px] text-[#64748b]">{p.lpnCode}</div>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <div className="font-mono-tabular font-semibold text-[#0f766e]">
-                        {p.skuCode || '—'}
-                      </div>
-                      <div className="text-[10px] text-[#64748b]">
-                        {p.category ? getCategoryLabel(p.category) : '—'}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#334155]">
-                      {p.lotNumber || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap font-semibold">
-                      {pAbc ? (
-                        <div>
-                          <span
-                            className={
-                              pAbc === 'A'
-                                ? 'text-[#0f766e]'
-                                : pAbc === 'B'
-                                ? 'text-[#0284c7]'
-                                : 'text-[#64748b]'
-                            }
-                          >
-                            Nhóm {pAbc}
-                          </span>
-                          {!st.out && (() => {
-                            const lotVal = abcResult.lotValueMap?.get(p.id);
-                            const lotPct = abcResult.lotValuePctMap?.get(p.id);
-                            if (typeof lotVal !== 'number' || typeof lotPct !== 'number') return null;
-                            return (
-                              <div className="text-[10px] font-normal text-[#64748b] mt-0.5">
-                                Giá trị lô: {lotVal.toLocaleString('vi-VN')} VNĐ ({lotPct.toFixed(1)}% tổng)
-                              </div>
-                            );
-                          })()}
-                        </div>
-                      ) : (
-                        <span className="text-[#64748b]">—</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#0f766e] font-medium">
-                      {locStr}
-                    </td>
                     <td className="py-2.5 px-3 text-[#0f172a] min-w-[170px]">{p.name}</td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#475569]">
-                      {fmtDate(p.dateIn)}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
-                      {p.qty} {p.unit}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#0f172a]">
-                      {fmtVND(amount)}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap text-[#475569]">
-                      {p.expiry ? fmtDate(p.expiry) : '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#475569]">
-                      {days === null ? '—' : `${days} ngày`}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
-                      {weight.toLocaleString('vi-VN')} kg
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span
-                        className={
-                          st.out
-                            ? 'text-[#64748b]'
-                            : st.effectiveQc === 'locked'
-                            ? 'text-[#b91c1c]'
-                            : st.effectiveQc === 'quarantine'
-                            ? 'text-[#0f766e]'
-                            : st.expiryState === 'expiring'
-                            ? 'text-[#b45309]'
-                            : 'text-[#15803d]'
-                        }
-                      >
-                        {statusParts.join(' · ')}
-                      </span>
-                    </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         {!st.out && (

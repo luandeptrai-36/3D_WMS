@@ -13,11 +13,9 @@ import {
   WarehouseZoneId,
 } from '../types/warehouse';
 import {
-  DEFAULT_PARAMS,
   LEVEL_COLORS,
   WAREHOUSE_ZONES,
   computeAbcClassification,
-  computeLayout,
   getAisleOffsetForRow,
   getDockWorldPos,
   getPalletCargoColorHex,
@@ -87,7 +85,7 @@ const _dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _rayHit = new THREE.Vector3();
 
 const TRUCK_BED_Y = 0.78;
-const RACK_OPACITY_STORAGE_KEY = 'khovand3d_rack_opacity_v2';
+const RACK_OPACITY_STORAGE_KEY = 'khovand3d_rack_opacity_v3';
 const DEFAULT_RACK_OPACITY = 0.15;
 
 function loadInitialRackOpacity(): number {
@@ -105,32 +103,14 @@ function loadInitialRackOpacity(): number {
   return DEFAULT_RACK_OPACITY;
 }
 
-function computeRackDensity(p: WarehouseParams, l: WarehouseLayout): number {
-  if (l.numRows <= 0 || l.perRow <= 0 || l.levels <= 0) return 0;
-  const area = Math.max(1, p.L * p.W);
-  const uprightCount = l.numRows * (l.perRow + 1) * 2;
-  const beamCount = l.numRows * l.perRow * l.levels * 2;
-  return (uprightCount + beamCount) / area;
-}
-
-const DENSITY_REF = computeRackDensity(DEFAULT_PARAMS, computeLayout(DEFAULT_PARAMS));
-
 function computeEmptyMatOpacity(effectiveOpacity: number, isTargetSelection: boolean): number {
   const baseOpacity = isTargetSelection ? 0.55 : 0.16;
   const scaled = Math.min(1, baseOpacity * (effectiveOpacity / DEFAULT_RACK_OPACITY));
   return isTargetSelection ? Math.max(0.35, scaled) : Math.max(0.02, scaled);
 }
 
-function computeEffectiveRackOpacity(
-  userOpacity: number,
-  p: WarehouseParams,
-  l: WarehouseLayout
-): number {
-  const density = computeRackDensity(p, l);
-  if (density <= 0 || DENSITY_REF <= 0) {
-    return Math.min(1, Math.max(0.05, userOpacity));
-  }
-  return Math.min(1, Math.max(0.05, (userOpacity * DENSITY_REF) / density));
+function computeEffectiveRackOpacity(userOpacity: number): number {
+  return Math.min(1, Math.max(0.05, userOpacity));
 }
 
 interface Waypoint {
@@ -629,15 +609,13 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     }
 
     function applyRackOpacity(opacity: number) {
-      const clamped = Math.min(1, Math.max(0.05, opacity));
+      const clamped = computeEffectiveRackOpacity(opacity);
       stateRef.current.rackOpacity = clamped;
       const {
-        params: p,
-        layout: l,
         pickingDestinationFor: pickingFor,
         interactionMode: mode,
       } = stateRef.current;
-      const effOpacity = computeEffectiveRackOpacity(clamped, p, l);
+      const effOpacity = computeEffectiveRackOpacity(clamped);
       const isTargetSelection = !!pickingFor || mode === 'drag';
       const emptyOpacity = computeEmptyMatOpacity(effOpacity, isTargetSelection);
 
@@ -678,12 +656,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         showRacks: racksVisible,
         rackOpacity: curRackOpacity,
       } = stateRef.current;
-      const curDensity = computeRackDensity(p, l);
-      const curEffectiveOpacity = computeEffectiveRackOpacity(curRackOpacity, p, l);
+      const curEffectiveOpacity = computeEffectiveRackOpacity(curRackOpacity);
       console.debug('[Warehouse3DViewport] Rebuild scene rack opacity:', {
         zone: WAREHOUSE_ZONES[curZoneId].label,
-        density: Number(curDensity.toFixed(4)),
-        density_ref: Number(DENSITY_REF.toFixed(4)),
         rackOpacity: curRackOpacity,
         effectiveOpacity: Number(curEffectiveOpacity.toFixed(4)),
       });
@@ -818,7 +793,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const uprightCount = l.numRows * (l.perRow + 1) * 2;
         const beamCount = l.numRows * l.perRow * l.levels * 2;
 
-        const initialEffOpacity = computeEffectiveRackOpacity(curRackOpacity, p, l);
+        const initialEffOpacity = computeEffectiveRackOpacity(curRackOpacity);
         const uprightGeo = new THREE.BoxGeometry(0.08, rackHeight, 0.08);
         const uprightMat = new THREE.MeshStandardMaterial({
           color: 0x334155,
@@ -974,7 +949,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
 
       const emptyGeo = new THREE.BoxGeometry(dims.dx * 0.88, dims.dy * 0.86, dims.dz * 0.88);
       const isTargetSelection = !!pickingFor || mode === 'drag';
-      const initialEmptyEffOpacity = computeEffectiveRackOpacity(curRackOpacity, p, l);
+      const initialEmptyEffOpacity = computeEffectiveRackOpacity(curRackOpacity);
       const emptyMat = new THREE.MeshBasicMaterial({
         color: isTargetSelection ? 0x22d3ee : 0x3b424b,
         wireframe: true,
