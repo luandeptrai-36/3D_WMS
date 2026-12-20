@@ -87,8 +87,8 @@ const _dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _rayHit = new THREE.Vector3();
 
 const TRUCK_BED_Y = 0.78;
-const RACK_OPACITY_STORAGE_KEY = 'khovand3d_rack_opacity';
-const DEFAULT_RACK_OPACITY = 0.35;
+const RACK_OPACITY_STORAGE_KEY = 'khovand3d_rack_opacity_v2';
+const DEFAULT_RACK_OPACITY = 0.15;
 
 function loadInitialRackOpacity(): number {
   try {
@@ -96,7 +96,7 @@ function loadInitialRackOpacity(): number {
     if (raw !== null) {
       const parsed = parseFloat(raw);
       if (Number.isFinite(parsed)) {
-        return Math.min(1, Math.max(0.1, parsed));
+        return Math.min(1, Math.max(0.05, parsed));
       }
     }
   } catch {
@@ -128,9 +128,9 @@ function computeEffectiveRackOpacity(
 ): number {
   const density = computeRackDensity(p, l);
   if (density <= 0 || DENSITY_REF <= 0) {
-    return Math.min(1, Math.max(0.12, userOpacity));
+    return Math.min(1, Math.max(0.05, userOpacity));
   }
-  return Math.min(1, Math.max(0.12, (userOpacity * DENSITY_REF) / density));
+  return Math.min(1, Math.max(0.05, (userOpacity * DENSITY_REF) / density));
 }
 
 interface Waypoint {
@@ -629,7 +629,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     }
 
     function applyRackOpacity(opacity: number) {
-      const clamped = Math.min(1, Math.max(0.1, opacity));
+      const clamped = Math.min(1, Math.max(0.05, opacity));
       stateRef.current.rackOpacity = clamped;
       const {
         params: p,
@@ -2465,7 +2465,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                     </div>
                     <input
                       type="range"
-                      min={0.1}
+                      min={0.05}
                       max={1}
                       step={0.01}
                       value={rackOpacity}
