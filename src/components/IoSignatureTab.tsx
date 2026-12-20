@@ -383,7 +383,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
         lotNumber: p.lotNumber,
         lpnCode: p.lpnCode,
         expiry: p.expiry,
-        abcClass: abcResult.classMap.get(p.id) || p.abcClass,
+        abcClass: abcResult.classMap.get(p.id),
       })),
       totalPallets: selectedPallets.length,
       totalVal: calcVal,
@@ -678,7 +678,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
                 const checked = selectedIds.includes(p.id);
                 const blockedReason = isBlockedForOutbound(p);
                 const verified = pdaVerifiedIds.includes(p.id);
-                const pAbc = abcResult.classMap.get(p.id) || p.abcClass;
+                const pAbc = abcResult.classMap.get(p.id);
                 return (
                   <div
                     key={p.id}

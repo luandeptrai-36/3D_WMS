@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  AbcClass,
   AsnRecord,
   CycleCountTask,
   IoRecord,
@@ -24,6 +23,7 @@ import {
   deriveProductGroup,
   fmtDate,
   generateStandardLotCode,
+  getValueGroupKey,
   locLabel,
   nextLotSequenceForDay,
   normalizeLegacyLocLabel,
@@ -475,7 +475,6 @@ export default function App() {
         price: number;
         unitWeight: number;
         expiryMonths: number;
-        abcClass: AbcClass;
         storageType: StorageType;
       }>
     > = {
@@ -487,7 +486,6 @@ export default function App() {
           price: 185000,
           unitWeight: 8.5,
           expiryMonths: 12,
-          abcClass: 'A',
           storageType: 'normal',
         },
         {
@@ -497,7 +495,6 @@ export default function App() {
           price: 118000,
           unitWeight: 3.2,
           expiryMonths: 6,
-          abcClass: 'A',
           storageType: 'fragile',
         },
         {
@@ -507,7 +504,6 @@ export default function App() {
           price: 460000,
           unitWeight: 12,
           expiryMonths: 18,
-          abcClass: 'B',
           storageType: 'normal',
         },
         {
@@ -517,7 +513,6 @@ export default function App() {
           price: 98000,
           unitWeight: 4.5,
           expiryMonths: 36,
-          abcClass: 'C',
           storageType: 'normal',
         },
       ],
@@ -529,7 +524,6 @@ export default function App() {
           price: 680000,
           unitWeight: 25,
           expiryMonths: 36,
-          abcClass: 'A',
           storageType: 'normal',
         },
         {
@@ -539,7 +533,6 @@ export default function App() {
           price: 3850000,
           unitWeight: 180,
           expiryMonths: 48,
-          abcClass: 'A',
           storageType: 'normal',
         },
         {
@@ -549,7 +542,6 @@ export default function App() {
           price: 195000,
           unitWeight: 22,
           expiryMonths: 60,
-          abcClass: 'B',
           storageType: 'fragile',
         },
         {
@@ -559,7 +551,6 @@ export default function App() {
           price: 92000,
           unitWeight: 50,
           expiryMonths: 6,
-          abcClass: 'C',
           storageType: 'normal',
         },
       ],
@@ -571,7 +562,6 @@ export default function App() {
           price: 320000,
           unitWeight: 12,
           expiryMonths: 6,
-          abcClass: 'A',
           storageType: 'cold',
         },
         {
@@ -581,7 +571,6 @@ export default function App() {
           price: 1650000,
           unitWeight: 10,
           expiryMonths: 12,
-          abcClass: 'A',
           storageType: 'cold',
         },
         {
@@ -591,7 +580,6 @@ export default function App() {
           price: 410000,
           unitWeight: 5,
           expiryMonths: 9,
-          abcClass: 'B',
           storageType: 'cold',
         },
         {
@@ -601,7 +589,6 @@ export default function App() {
           price: 110000,
           unitWeight: 4,
           expiryMonths: 18,
-          abcClass: 'C',
           storageType: 'cold',
         },
       ],
@@ -643,7 +630,7 @@ export default function App() {
       code,
       createdAtMs,
       productGroup: effGroup,
-      abcClass: tpl.abcClass,
+      abcClass: undefined,
       lpnCode,
       lotNumber,
       mfgDate: today,
@@ -666,7 +653,7 @@ export default function App() {
       movementHistory: [],
     };
     const previewAbc = computeAbcClassification([...pallets, draftPal]);
-    const effAbc = tpl.abcClass || previewAbc.classMap.get(draftId) || 'B';
+    const effAbc = previewAbc.classMap.get(draftId) || 'B';
 
     const { slotIndex: targetSlot, warning: putAwayWarning } = suggestPutAwaySlotWithWarning(
       layout,
@@ -677,7 +664,8 @@ export default function App() {
       expiryIso,
       pallets,
       slotAssignments,
-      tpl.qty * tpl.unitWeight
+      tpl.qty * tpl.unitWeight,
+      getValueGroupKey(draftPal)
     );
     if (targetSlot === null) {
       setArrangeNoticeIsWarning(true);
@@ -1401,6 +1389,7 @@ export default function App() {
         pallet={detailPallet}
         layout={layout}
         slotAssignments={slotAssignments}
+        abcResult={abcResult}
         onClose={() => setDetailPalletId(null)}
         onOpenImage={(src) => setLightboxSrc(src)}
         onLocateIn3D={handleLocateIn3D}

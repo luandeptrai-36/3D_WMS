@@ -1,6 +1,6 @@
 import React from 'react';
 import { PalletRecord, WarehouseLayout, WarehouseZoneId } from '../types/warehouse';
-import { fmtDate, fmtVND, locLabel, palletStatus, slotIndexToRCL } from '../utils/warehouseMath';
+import { AbcAnalysisResult, fmtDate, fmtVND, locLabel, palletStatus, slotIndexToRCL } from '../utils/warehouseMath';
 import { Download, MapPin, X } from 'lucide-react';
 import { getCategoryLabel } from '../utils/gs1Barcode';
 import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
@@ -41,6 +41,7 @@ interface PalletDetailModalProps {
   pallet: PalletRecord | null;
   layout: WarehouseLayout;
   slotAssignments: Map<string, number>;
+  abcResult?: AbcAnalysisResult;
   onClose: () => void;
   onOpenImage: (src: string) => void;
   onLocateIn3D: (palletId: string) => void;
@@ -51,6 +52,7 @@ export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
   pallet,
   layout,
   slotAssignments,
+  abcResult,
   onClose,
   onOpenImage,
   onLocateIn3D,
@@ -165,20 +167,34 @@ export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
             </div>
             <div>
               Nhóm SP / Phân nhóm ABC:{' '}
-              <b className="text-[#0f172a] font-mono-tabular">
-                {pallet.productGroup || '—'} ·{' '}
-                <span
-                  className={
-                    pallet.abcClass === 'A'
-                      ? 'text-[#0f766e]'
-                      : pallet.abcClass === 'B'
-                      ? 'text-[#0284c7]'
-                      : 'text-[#475569]'
-                  }
-                >
-                  {pallet.abcClass ? `Nhóm ${pallet.abcClass}` : 'Tự động (80/20)'}
-                </span>
-              </b>
+              {(() => {
+                const liveAbc = abcResult?.classMap.get(pallet.id);
+                const lotVal = abcResult?.lotValueMap?.get(pallet.id);
+                const lotPct = abcResult?.lotValuePctMap?.get(pallet.id);
+                return (
+                  <>
+                    <b className="text-[#0f172a] font-mono-tabular">
+                      {pallet.productGroup || '—'} ·{' '}
+                      <span
+                        className={
+                          liveAbc === 'A'
+                            ? 'text-[#0f766e]'
+                            : liveAbc === 'B'
+                            ? 'text-[#0284c7]'
+                            : 'text-[#475569]'
+                        }
+                      >
+                        {liveAbc ? `Nhóm ${liveAbc}` : 'Tự động (80/20)'}
+                      </span>
+                    </b>
+                    {!st.out && typeof lotVal === 'number' && typeof lotPct === 'number' && (
+                      <div className="text-[11px] font-mono-tabular text-[#475569] mt-0.5">
+                        Giá trị lô: {lotVal.toLocaleString('vi-VN')} VNĐ ({lotPct.toFixed(1)}% tổng)
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
             <div>
               Kiểm soát QC:{' '}

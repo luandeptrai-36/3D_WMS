@@ -250,6 +250,9 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             <div className="text-[10px] text-[#64748b]">
               {abcResult.summary.A.valuePct.toFixed(0)}% GT
             </div>
+            <div className="text-[10px] text-[#475569] mt-0.5 truncate" title={fmtVND(abcResult.summary.A.value)}>
+              {abcResult.summary.A.value.toLocaleString('vi-VN')} VNĐ
+            </div>
           </div>
           <div className="p-2.5">
             <div className="text-[10px] text-[#0284c7] font-semibold">Nhóm B · Tầng dưới</div>
@@ -258,6 +261,9 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             </div>
             <div className="text-[10px] text-[#64748b]">
               {abcResult.summary.B.valuePct.toFixed(0)}% GT
+            </div>
+            <div className="text-[10px] text-[#475569] mt-0.5 truncate" title={fmtVND(abcResult.summary.B.value)}>
+              {abcResult.summary.B.value.toLocaleString('vi-VN')} VNĐ
             </div>
           </div>
           <div className="p-2.5">
@@ -268,7 +274,13 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             <div className="text-[10px] text-[#64748b]">
               {abcResult.summary.C.valuePct.toFixed(0)}% GT
             </div>
+            <div className="text-[10px] text-[#475569] mt-0.5 truncate" title={fmtVND(abcResult.summary.C.value)}>
+              {abcResult.summary.C.value.toLocaleString('vi-VN')} VNĐ
+            </div>
           </div>
+        </div>
+        <div className="text-[11px] font-mono-tabular text-[#475569]">
+          Tổng giá trị tồn: <b className="text-[#0f172a]">{abcResult.totalValue.toLocaleString('vi-VN')} VNĐ</b>
         </div>
         {zoneMeta.rule === 'LIFO' && (
           <p className="text-[11px] text-[#64748b] leading-relaxed">
@@ -365,9 +377,19 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
               <div className="flex justify-between gap-2">
                 <span>Phân nhóm ABC</span>
                 <b className="text-[#0f766e] font-mono-tabular">
-                  Nhóm {abcResult.classMap.get(foundPallet.pallet.id) || foundPallet.pallet.abcClass || 'C'}
+                  Nhóm {abcResult.classMap.get(foundPallet.pallet.id) || 'C'}
                 </b>
               </div>
+              {(() => {
+                const lotVal = abcResult.lotValueMap?.get(foundPallet.pallet.id);
+                const lotPct = abcResult.lotValuePctMap?.get(foundPallet.pallet.id);
+                if (typeof lotVal !== 'number' || typeof lotPct !== 'number') return null;
+                return (
+                  <div className="text-[10px] font-mono-tabular text-[#475569] text-right">
+                    Giá trị lô: {lotVal.toLocaleString('vi-VN')} VNĐ ({lotPct.toFixed(1)}% tổng)
+                  </div>
+                );
+              })()}
               <div className="flex justify-between gap-2">
                 <span>Kiểm soát QC</span>
                 <b

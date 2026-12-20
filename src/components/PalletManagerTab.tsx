@@ -510,7 +510,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       p.gs1Barcode || '',
       p.lpnCode || '',
       p.lotNumber || '',
-      abcResult.classMap.get(p.id) || p.abcClass || '—',
+      abcResult.classMap.get(p.id) || '—',
       palletStatus(p).effectiveQc,
       p.parentBatch || '',
       p.name,
@@ -1171,7 +1171,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         return locLabel(row, col, lvl, zoneId);
                       })()
                     : '—';
-                const pAbc = abcResult.classMap.get(p.id) || p.abcClass;
+                const pAbc = abcResult.classMap.get(p.id);
 
                 const statusParts: string[] = [st.out ? 'Đã xuất' : 'Đang tồn'];
                 if (!st.out) {
@@ -1207,17 +1207,29 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                     </td>
                     <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap font-semibold">
                       {pAbc ? (
-                        <span
-                          className={
-                            pAbc === 'A'
-                              ? 'text-[#0f766e]'
-                              : pAbc === 'B'
-                              ? 'text-[#0284c7]'
-                              : 'text-[#64748b]'
-                          }
-                        >
-                          Nhóm {pAbc}
-                        </span>
+                        <div>
+                          <span
+                            className={
+                              pAbc === 'A'
+                                ? 'text-[#0f766e]'
+                                : pAbc === 'B'
+                                ? 'text-[#0284c7]'
+                                : 'text-[#64748b]'
+                            }
+                          >
+                            Nhóm {pAbc}
+                          </span>
+                          {!st.out && (() => {
+                            const lotVal = abcResult.lotValueMap?.get(p.id);
+                            const lotPct = abcResult.lotValuePctMap?.get(p.id);
+                            if (typeof lotVal !== 'number' || typeof lotPct !== 'number') return null;
+                            return (
+                              <div className="text-[10px] font-normal text-[#64748b] mt-0.5">
+                                Giá trị lô: {lotVal.toLocaleString('vi-VN')} VNĐ ({lotPct.toFixed(1)}% tổng)
+                              </div>
+                            );
+                          })()}
+                        </div>
                       ) : (
                         <span className="text-[#64748b]">—</span>
                       )}

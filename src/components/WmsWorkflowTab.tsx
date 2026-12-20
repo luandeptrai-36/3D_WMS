@@ -19,6 +19,7 @@ import {
   fmtVND,
   generateStandardLotCode,
   getPalletWeight,
+  getValueGroupKey,
   locLabel,
   nextLotSequenceForDay,
   nowLocalISO,
@@ -270,7 +271,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       unit: unit.trim() || 'thùng',
       unitWeight: parseFloat(unitWeight) || 0,
       unitVolume: parseFloat(unitVolume) || 0,
-      price: parseFloat(price) || 0,
+      price: Math.max(0, parseFloat(price) || 0),
       dock,
       eta,
       storageType,
@@ -548,7 +549,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     null;
 
   const activePutAwayAbc = activePutAwayPallet
-    ? activePutAwayPallet.abcClass || abcResult.classMap.get(activePutAwayPallet.id) || 'B'
+    ? abcResult.classMap.get(activePutAwayPallet.id) || 'B'
     : 'B';
 
   const occupiedPutAwaySlots = useMemo(() => {
@@ -600,7 +601,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       activePutAwayPallet.expiry,
       pallets,
       slotAssignments,
-      getPalletWeight(activePutAwayPallet)
+      getPalletWeight(activePutAwayPallet),
+      getValueGroupKey(activePutAwayPallet)
     );
     if (opt === null) return null;
     const { row, col, lvl } = slotIndexToRCL(opt, layout);
@@ -968,6 +970,17 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   step={0.1}
                   value={unitWeight}
                   onChange={(e) => setUnitWeight(e.target.value)}
+                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#64748b] mb-1">Đơn giá / ĐVT (VNĐ)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1000}
+                  value={price}
+                  onChange={(e) => setPrice(e.target.value)}
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                 />
               </div>
@@ -1552,6 +1565,16 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                     <div className="text-xs text-[#64748b]">
                       Chọn vị trí kệ đích cụ thể ({zoneMeta.ruleTitle} · Nhóm{' '}
                       <span className="text-[#0f766e] font-semibold">{activePutAwayAbc}</span>):
+                      {(() => {
+                        const lotVal = abcResult.lotValueMap?.get(activePutAwayPallet.id);
+                        const lotPct = abcResult.lotValuePctMap?.get(activePutAwayPallet.id);
+                        if (typeof lotVal !== 'number' || typeof lotPct !== 'number') return null;
+                        return (
+                          <div className="text-[11px] font-mono-tabular text-[#475569] mt-0.5">
+                            Giá trị lô: {lotVal.toLocaleString('vi-VN')} VNĐ ({lotPct.toFixed(1)}% tổng)
+                          </div>
+                        );
+                      })()}
                     </div>
                     <span className="font-mono-tabular text-xs text-[#0284c7]">
                       LPN chỉ định: {activePutAwayPallet.lpnCode || activePutAwayPallet.code}

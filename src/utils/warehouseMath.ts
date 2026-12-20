@@ -262,6 +262,8 @@ export interface AbcGroupStat {
 
 export interface AbcAnalysisResult {
   classMap: Map<string, AbcClass>;
+  lotValueMap?: Map<string, number>;
+  lotValuePctMap?: Map<string, number>;
   totalValue: number;
   totalItems: number;
   summary: Record<AbcClass, AbcGroupStat>;
@@ -288,6 +290,8 @@ function getAbcGroupKey(p: PalletRecord): string {
 export function computeAbcClassification(pallets: PalletRecord[]): AbcAnalysisResult {
   const inStock = pallets.filter((p) => !p.dateOut);
   const classMap = new Map<string, AbcClass>();
+  const lotValueMap = new Map<string, number>();
+  const lotValuePctMap = new Map<string, number>();
 
   const summary: Record<AbcClass, AbcGroupStat> = {
     A: { count: 0, itemPct: 0, value: 0, valuePct: 0 },
@@ -296,7 +300,7 @@ export function computeAbcClassification(pallets: PalletRecord[]): AbcAnalysisRe
   };
 
   if (inStock.length === 0) {
-    return { classMap, totalValue: 0, totalItems: 0, summary };
+    return { classMap, lotValueMap, lotValuePctMap, totalValue: 0, totalItems: 0, summary };
   }
 
   const groupMap = new Map<string, { items: Array<{ pallet: PalletRecord; value: number }>; value: number }>();
@@ -336,9 +340,12 @@ export function computeAbcClassification(pallets: PalletRecord[]): AbcAnalysisRe
     }
     runningVal += group.value;
 
+    const groupPct = totalValue > 0 ? (group.value / totalValue) * 100 : 0;
     for (const entry of group.items) {
-      const cls: AbcClass = entry.pallet.abcClass || groupCls;
+      const cls: AbcClass = groupCls;
       classMap.set(entry.pallet.id, cls);
+      lotValueMap.set(entry.pallet.id, group.value);
+      lotValuePctMap.set(entry.pallet.id, groupPct);
       summary[cls].count += 1;
       summary[cls].value += entry.value;
     }
@@ -349,7 +356,7 @@ export function computeAbcClassification(pallets: PalletRecord[]): AbcAnalysisRe
     summary[cls].valuePct = totalValue > 0 ? (summary[cls].value / totalValue) * 100 : 0;
   });
 
-  return { classMap, totalValue, totalItems, summary };
+  return { classMap, lotValueMap, lotValuePctMap, totalValue, totalItems, summary };
 }
 
 export function getPalletCargoColorHex(
@@ -362,7 +369,7 @@ export function getPalletCargoColorHex(
     return LEVEL_COLORS[lvl % LEVEL_COLORS.length];
   }
   if (colorMode === 'abc') {
-    const cls = abcClass || p.abcClass || 'C';
+    const cls = abcClass || 'C';
     return ABC_COLORS[cls];
   }
   const st = palletStatus(p);
@@ -596,6 +603,16 @@ export function getPalletWeight(p: PalletRecord): number {
 }
 
 /**
+ * Value-group key for clustering similar pallets in the same rack row along consecutive columns.
+ * Currently defined as: same product (skuCode, or name if skuCode is missing) + same unit price.
+ */
+export function getValueGroupKey(p: PalletRecord): string {
+  const productKey = (p.skuCode || p.name || '').trim().toUpperCase();
+  const unitPrice = Number.isFinite(p.price) ? Math.round(p.price * 100) / 100 : 0;
+  return `${productKey}|${unitPrice}`;
+}
+
+/**
  * Splits rack tiers into 3 ABC bands (0-indexed: 0 = tầng 01 thấp nhất):
  * - B: tầng dưới (tầng 01)
  * - A: tầng giữa (các tầng giữa; nếu <= 2 tầng thì dùng tầng thấp)
@@ -612,6 +629,17 @@ export function getAbcLevelBands(totalLevels: number): Record<AbcClass, number[]
     A: middle,
     C: [totalLevels - 1],
   };
+}
+
+function getPrimaryBandLevelCount(
+  totalLevels: number,
+  abcClass: AbcClass,
+  storageType: StorageType
+): number {
+  if (totalLevels <= 0) return 0;
+  if (storageType === 'fragile') return 1;
+  if (totalLevels <= 2) return 1;
+  return Math.max(1, getAbcLevelBands(totalLevels)[abcClass].length);
 }
 
 /**
@@ -642,9 +670,9 @@ function getOrderedLevelsForAbc(
 
 /**
  * Generates ordered slot indices following the zone rule:
- * - FIFO (Khu A): tầng theo dải ABC (B dưới, A giữa, C trên), mỗi tầng khoang 01 -> cuối, cùng khoang dãy 01, 02, 03...
- * - LIFO (Khu B): KHÔNG dùng ABC chọn tầng; tầng thấp -> cao, mỗi tầng khoang 01 -> cuối, cùng khoang dãy 01, 02, 03...
- * - FEFO (Khu C): khoang 01 -> cuối (gần cửa -> sâu), tầng theo dải ABC (B dưới, A giữa, C trên), cùng tầng dãy 01, 02, 03...
+ * - FIFO (Khu A): tầng theo dải ABC (B dưới, A giữa, C trên), mỗi tầng dãy 01 -> cuối, khoang 01 -> cuối.
+ * - LIFO (Khu B): KHÔNG dùng ABC chọn tầng; tầng thấp -> cao, khoang 01 -> cuối, dãy 01 -> cuối.
+ * - FEFO (Khu C): khoang 01 -> cuối (gần cửa -> sâu), tầng theo dải ABC (B dưới, A giữa, C trên), dãy 01 -> cuối.
  */
 function buildOrderedSlotCandidates(
   layout: WarehouseLayout,
@@ -685,8 +713,8 @@ function buildOrderedSlotCandidates(
 
   // FIFO
   for (const lvl of orderedLevels) {
-    for (const col of colAsc) {
-      for (const row of rowAsc) {
+    for (const row of rowAsc) {
+      for (const col of colAsc) {
         result.push(rclToSlotIndex(row, col, lvl, layout));
       }
     }
@@ -697,6 +725,246 @@ function buildOrderedSlotCandidates(
 export interface PutAwaySuggestion {
   slotIndex: number | null;
   warning: string | null;
+}
+
+interface GroupPlacementStats {
+  row: number;
+  lvl: number;
+  minCol: number;
+  maxCol: number;
+  count: number;
+}
+
+function collectGroupStatsOnRack(
+  groupKey: string,
+  layout: WarehouseLayout,
+  usedSlots: Set<number>,
+  existingPallets?: PalletRecord[],
+  slotAssignments?: Map<string, number>,
+  matchExpiry?: string
+): GroupPlacementStats[] {
+  if (!groupKey || !existingPallets || existingPallets.length === 0) return [];
+  const byRowLvl = new Map<string, GroupPlacementStats>();
+  const normTargetExp =
+    matchExpiry !== undefined
+      ? matchExpiry && matchExpiry.trim()
+        ? matchExpiry.trim()
+        : '9999-12-31'
+      : null;
+
+  for (const p of existingPallets) {
+    if (p.dateOut) continue;
+    if (getValueGroupKey(p) !== groupKey) continue;
+    if (normTargetExp !== null) {
+      const pExp = p.expiry && p.expiry.trim() ? p.expiry.trim() : '9999-12-31';
+      if (pExp !== normTargetExp) continue;
+    }
+    const sIdx = slotAssignments ? slotAssignments.get(p.id) : p.slotIndex;
+    if (typeof sIdx !== 'number' || sIdx < 0 || sIdx >= layout.total) continue;
+    if (!usedSlots.has(sIdx)) continue;
+    const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
+    const key = `${row}:${lvl}`;
+    const existing = byRowLvl.get(key);
+    if (!existing) {
+      byRowLvl.set(key, { row, lvl, minCol: col, maxCol: col, count: 1 });
+    } else {
+      if (col < existing.minCol) existing.minCol = col;
+      if (col > existing.maxCol) existing.maxCol = col;
+      existing.count += 1;
+    }
+  }
+  return Array.from(byRowLvl.values());
+}
+
+/**
+ * Finds the best contiguous horizontal run (same row & level, consecutive columns)
+ * for a batch of `count` pallets belonging to a group with no existing slots on that level.
+ * Prefers completely empty (row, lvl) rows in the primary ABC band first so distinct value
+ * groups get their own dedicated rows when available.
+ */
+function findBestRowRunForNewGroup(
+  count: number,
+  layout: WarehouseLayout,
+  usedSlots: Set<number>,
+  orderedLevels: number[],
+  primaryBandCount: number,
+  minCol = 0,
+  maxCol = layout.perRow - 1
+): number[] | null {
+  if (count <= 0 || layout.total <= 0 || minCol > maxCol) return null;
+
+  const isRowLvlEmpty = (row: number, lvl: number): boolean => {
+    for (let c = 0; c < layout.perRow; c++) {
+      if (usedSlots.has(rclToSlotIndex(row, c, lvl, layout))) return false;
+    }
+    return true;
+  };
+
+  const findRunOnRowLvl = (
+    row: number,
+    lvl: number,
+    needed: number
+  ): { slots: number[]; startCol: number } | null => {
+    let runStart = -1;
+    let runLen = 0;
+    for (let c = minCol; c <= maxCol; c++) {
+      const sIdx = rclToSlotIndex(row, c, lvl, layout);
+      if (!usedSlots.has(sIdx)) {
+        if (runLen === 0) runStart = c;
+        runLen += 1;
+        if (runLen === needed) {
+          const slots: number[] = [];
+          for (let k = 0; k < needed; k++) {
+            slots.push(rclToSlotIndex(row, runStart + k, lvl, layout));
+          }
+          return { slots, startCol: runStart };
+        }
+      } else {
+        runStart = -1;
+        runLen = 0;
+      }
+    }
+    return null;
+  };
+
+  const findLongestRunOnRowLvl = (
+    row: number,
+    lvl: number
+  ): { slots: number[]; len: number; startCol: number } => {
+    let bestStart = -1;
+    let bestLen = 0;
+    let curStart = -1;
+    let curLen = 0;
+    for (let c = minCol; c <= maxCol; c++) {
+      const sIdx = rclToSlotIndex(row, c, lvl, layout);
+      if (!usedSlots.has(sIdx)) {
+        if (curLen === 0) curStart = c;
+        curLen += 1;
+        if (curLen > bestLen) {
+          bestLen = curLen;
+          bestStart = curStart;
+        }
+      } else {
+        curStart = -1;
+        curLen = 0;
+      }
+    }
+    const slots: number[] = [];
+    for (let k = 0; k < bestLen; k++) {
+      slots.push(rclToSlotIndex(row, bestStart + k, lvl, layout));
+    }
+    return { slots, len: bestLen, startCol: bestStart };
+  };
+
+  const primaryLevels = orderedLevels.slice(0, primaryBandCount);
+  const overflowLevels = orderedLevels.slice(primaryBandCount);
+
+  const searchBand = (levels: number[]): number[] | null => {
+    // Pass 1: completely empty (row, lvl) with enough contiguous free columns (nearest dock)
+    for (const lvl of levels) {
+      for (let r = 0; r < layout.numRows; r++) {
+        if (!isRowLvlEmpty(r, lvl)) continue;
+        const found = findRunOnRowLvl(r, lvl, Math.min(count, maxCol - minCol + 1));
+        if (found) return found.slots;
+      }
+    }
+    // Pass 2: any (row, lvl) with enough contiguous free columns (nearest dock)
+    for (const lvl of levels) {
+      for (let r = 0; r < layout.numRows; r++) {
+        const found = findRunOnRowLvl(r, lvl, count);
+        if (found) return found.slots;
+      }
+    }
+    // Pass 3: (row, lvl) with longest contiguous free run
+    let best: { slots: number[]; len: number; startCol: number } | null = null;
+    for (const lvl of levels) {
+      for (let r = 0; r < layout.numRows; r++) {
+        const cand = findLongestRunOnRowLvl(r, lvl);
+        if (cand.len === 0) continue;
+        if (
+          !best ||
+          cand.len > best.len ||
+          (cand.len === best.len && cand.startCol < best.startCol)
+        ) {
+          best = cand;
+        }
+      }
+    }
+    return best && best.slots.length > 0 ? best.slots : null;
+  };
+
+  return searchBand(primaryLevels) || searchBand(overflowLevels);
+}
+
+/**
+ * Picks an adjacent free slot in the same (row, lvl) as existing group pallets
+ * (preferring immediately after farthest-from-dock col, then immediately before nearest-to-dock col,
+ * then closest free col in that same row/level).
+ */
+function findAdjacentSlotInGroupRows(
+  stats: GroupPlacementStats[],
+  layout: WarehouseLayout,
+  usedSlots: Set<number>,
+  orderedLevels: number[],
+  minCol = 0,
+  maxCol = layout.perRow - 1
+): number | null {
+  if (stats.length === 0 || minCol > maxCol) return null;
+  const lvlRank = new Map<number, number>();
+  orderedLevels.forEach((l, i) => lvlRank.set(l, i));
+
+  const sortedStats = [...stats].sort((a, b) => {
+    const ra = lvlRank.get(a.lvl) ?? 999;
+    const rb = lvlRank.get(b.lvl) ?? 999;
+    if (ra !== rb) return ra - rb;
+    return a.row - b.row;
+  });
+
+  // 1) Try same (row, lvl): maxCol+1, then minCol-1, then closest free col in same (row, lvl)
+  for (const st of sortedStats) {
+    const afterCol = st.maxCol + 1;
+    if (afterCol >= minCol && afterCol <= maxCol) {
+      const sIdx = rclToSlotIndex(st.row, afterCol, st.lvl, layout);
+      if (!usedSlots.has(sIdx)) return sIdx;
+    }
+    const beforeCol = st.minCol - 1;
+    if (beforeCol >= minCol && beforeCol <= maxCol) {
+      const sIdx = rclToSlotIndex(st.row, beforeCol, st.lvl, layout);
+      if (!usedSlots.has(sIdx)) return sIdx;
+    }
+    let bestCol = -1;
+    let bestDist = Infinity;
+    for (let c = minCol; c <= maxCol; c++) {
+      const sIdx = rclToSlotIndex(st.row, c, st.lvl, layout);
+      if (usedSlots.has(sIdx)) continue;
+      const dist = Math.min(Math.abs(c - st.maxCol), Math.abs(c - st.minCol));
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestCol = c;
+      }
+    }
+    if (bestCol >= 0) return rclToSlotIndex(st.row, bestCol, st.lvl, layout);
+  }
+
+  // 2) If group's own row(s) are full on their level, try adjacent rows on the same level
+  for (const st of sortedStats) {
+    const adjRows = Array.from({ length: layout.numRows }, (_, r) => r)
+      .filter((r) => r !== st.row)
+      .sort((a, b) => {
+        const da = Math.abs(a - st.row);
+        const db = Math.abs(b - st.row);
+        if (da !== db) return da - db;
+        return a - b;
+      });
+    for (const r of adjRows) {
+      for (let c = minCol; c <= maxCol; c++) {
+        const sIdx = rclToSlotIndex(r, c, st.lvl, layout);
+        if (!usedSlots.has(sIdx)) return sIdx;
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -712,15 +980,26 @@ export function suggestPutAwaySlotWithWarning(
   expiryDate?: string,
   existingPallets?: PalletRecord[],
   slotAssignments?: Map<string, number>,
-  palletWeight?: number
+  palletWeight?: number,
+  valueGroupKey?: string
 ): PutAwaySuggestion {
   const candidates = buildOrderedSlotCandidates(layout, storageType, zoneRule, abcClass);
   if (candidates.length === 0) return { slotIndex: null, warning: null };
+  const orderedLevels = getOrderedLevelsForAbc(layout.levels, abcClass, storageType);
+  const primaryBandCount = getPrimaryBandLevelCount(layout.levels, abcClass, storageType);
 
-  // Khu B (LIFO): weight-based stacking (heavy below, light above), no floating pallets
+  // Khu B (LIFO): weight-based stacking (heavy below, light above) is mandatory;
+  // value-group clustering only chooses among valid slots (preferring same row as group).
   if (zoneRule === 'LIFO') {
     const hasNewWeight = typeof palletWeight === 'number' && Number.isFinite(palletWeight);
     const newWeight = hasNewWeight ? Math.max(0, palletWeight!) : null;
+    const groupRows = valueGroupKey
+      ? new Set(
+          collectGroupStatsOnRack(valueGroupKey, layout, usedSlots, existingPallets, slotAssignments).map(
+            (s) => s.row
+          )
+        )
+      : new Set<number>();
 
     if (newWeight !== null && existingPallets && existingPallets.length > 0) {
       const weightBySlot = new Map<number, number>();
@@ -731,7 +1010,7 @@ export function suggestPutAwaySlotWithWarning(
         weightBySlot.set(sIdx, getPalletWeight(p));
       }
 
-      // Pass 1: first free slot satisfying both stacking rules
+      const validSlots: number[] = [];
       for (const idx of candidates) {
         if (usedSlots.has(idx)) continue;
         const { row, col, lvl } = slotIndexToRCL(idx, layout);
@@ -754,7 +1033,19 @@ export function suggestPutAwaySlotWithWarning(
             aboveOk = typeof aboveW === 'number' && aboveW <= newWeight;
           }
         }
-        if (aboveOk) return { slotIndex: idx, warning: null };
+        if (aboveOk) validSlots.push(idx);
+      }
+
+      if (validSlots.length > 0) {
+        if (groupRows.size > 0) {
+          const groupMatch = validSlots.find((sIdx) =>
+            groupRows.has(slotIndexToRCL(sIdx, layout).row)
+          );
+          if (typeof groupMatch === 'number') {
+            return { slotIndex: groupMatch, warning: null };
+          }
+        }
+        return { slotIndex: validSlots[0], warning: null };
       }
 
       // Fallback: lowest, closest-to-door, non-floating free slot + warning
@@ -777,17 +1068,25 @@ export function suggestPutAwaySlotWithWarning(
       return { slotIndex: null, warning: null };
     }
 
-    // Without weight info, still avoid floating slots
-    for (const idx of candidates) {
-      if (usedSlots.has(idx)) continue;
+    // Without weight info, still avoid floating slots (preferring same row as group)
+    const nonFloatingSlots = candidates.filter((idx) => {
+      if (usedSlots.has(idx)) return false;
       const { row, col, lvl } = slotIndexToRCL(idx, layout);
-      const nonFloating =
-        lvl === 0 || usedSlots.has(rclToSlotIndex(row, col, lvl - 1, layout));
-      if (nonFloating) return { slotIndex: idx, warning: null };
+      return lvl === 0 || usedSlots.has(rclToSlotIndex(row, col, lvl - 1, layout));
+    });
+    if (nonFloatingSlots.length > 0) {
+      if (groupRows.size > 0) {
+        const match = nonFloatingSlots.find((sIdx) =>
+          groupRows.has(slotIndexToRCL(sIdx, layout).row)
+        );
+        if (typeof match === 'number') return { slotIndex: match, warning: null };
+      }
+      return { slotIndex: nonFloatingSlots[0], warning: null };
     }
   }
 
-  // Khu C (FEFO): expiry determines khoang (col), ABC determines tier (lvl)
+  // Khu C (FEFO): expiry determines khoang (col), ABC determines tier (lvl).
+  // Same-group + same-expiry pallets are clustered adjacently in the same row when valid.
   if (zoneRule === 'FEFO' && existingPallets && existingPallets.length > 0) {
     const newExp = expiryDate && expiryDate.trim() ? expiryDate.trim() : '9999-12-31';
     let maxEarlierCol = -1;
@@ -810,17 +1109,66 @@ export function suggestPutAwaySlotWithWarning(
     }
 
     if (hasPositioned) {
-      // Pass 1: find a free slot strictly between earlier-expiring and later-expiring columns,
-      // following candidates order (colAsc -> ABC tier order -> rowAsc).
-      for (const sIdx of candidates) {
-        if (usedSlots.has(sIdx)) continue;
-        const { col } = slotIndexToRCL(sIdx, layout);
-        if (col > maxEarlierCol && col < minLaterCol) {
-          return { slotIndex: sIdx, warning: null };
+      const validMinCol = maxEarlierCol + 1;
+      const validMaxCol = minLaterCol - 1;
+
+      if (validMinCol <= validMaxCol) {
+        if (valueGroupKey) {
+          // Prefer same value group + same expiry in same row first
+          const sameExpStats = collectGroupStatsOnRack(
+            valueGroupKey,
+            layout,
+            usedSlots,
+            existingPallets,
+            slotAssignments,
+            expiryDate || ''
+          );
+          const sameExpAdj = findAdjacentSlotInGroupRows(
+            sameExpStats,
+            layout,
+            usedSlots,
+            orderedLevels,
+            validMinCol,
+            validMaxCol
+          );
+          if (sameExpAdj !== null) return { slotIndex: sameExpAdj, warning: null };
+
+          // Next prefer same value group (any expiry) in same row within valid FEFO cols
+          const anyExpStats = collectGroupStatsOnRack(
+            valueGroupKey,
+            layout,
+            usedSlots,
+            existingPallets,
+            slotAssignments
+          );
+          if (anyExpStats.length > 0) {
+            const lvlRank = new Map<number, number>();
+            orderedLevels.forEach((l, i) => lvlRank.set(l, i));
+            const sortedAny = [...anyExpStats].sort((a, b) => {
+              const ra = lvlRank.get(a.lvl) ?? 999;
+              const rb = lvlRank.get(b.lvl) ?? 999;
+              return ra !== rb ? ra - rb : a.row - b.row;
+            });
+            for (const st of sortedAny) {
+              for (let c = validMinCol; c <= validMaxCol; c++) {
+                const sIdx = rclToSlotIndex(st.row, c, st.lvl, layout);
+                if (!usedSlots.has(sIdx)) return { slotIndex: sIdx, warning: null };
+              }
+            }
+          }
+        }
+
+        // Standard FEFO pass 1: strictly between earlier and later columns
+        for (const sIdx of candidates) {
+          if (usedSlots.has(sIdx)) continue;
+          const { col } = slotIndexToRCL(sIdx, layout);
+          if (col >= validMinCol && col <= validMaxCol) {
+            return { slotIndex: sIdx, warning: null };
+          }
         }
       }
 
-      // Pass 2: no strictly-between column available -> nearest free column (ABC tier preferred)
+      // Pass 2: no strictly-between column available -> nearest free column (prefer same group row)
       const targetCol =
         maxEarlierCol >= 0 && minLaterCol < layout.perRow
           ? (maxEarlierCol + minLaterCol) / 2
@@ -830,19 +1178,64 @@ export function suggestPutAwaySlotWithWarning(
           ? Math.max(0, minLaterCol - 1)
           : 0;
 
+      const groupRows = valueGroupKey
+        ? new Set(
+            collectGroupStatsOnRack(
+              valueGroupKey,
+              layout,
+              usedSlots,
+              existingPallets,
+              slotAssignments
+            ).map((s) => s.row)
+          )
+        : new Set<number>();
+
       let bestSlot: number | null = null;
       let bestDist = Infinity;
+      let bestGroupMatch = false;
       for (const sIdx of candidates) {
         if (usedSlots.has(sIdx)) continue;
-        const { col } = slotIndexToRCL(sIdx, layout);
+        const { row, col } = slotIndexToRCL(sIdx, layout);
         const dist = Math.abs(col - targetCol);
-        if (dist < bestDist) {
+        const isGroupMatch = groupRows.has(row);
+        if (
+          dist < bestDist ||
+          (dist === bestDist && isGroupMatch && !bestGroupMatch)
+        ) {
           bestDist = dist;
           bestSlot = sIdx;
+          bestGroupMatch = isGroupMatch;
         }
       }
       return { slotIndex: bestSlot, warning: null };
     }
+  }
+
+  // Khu A (FIFO): value-group clustering along consecutive columns inside the same row
+  if (zoneRule === 'FIFO') {
+    if (valueGroupKey && existingPallets && existingPallets.length > 0) {
+      const stats = collectGroupStatsOnRack(
+        valueGroupKey,
+        layout,
+        usedSlots,
+        existingPallets,
+        slotAssignments
+      );
+      if (stats.length > 0) {
+        const adj = findAdjacentSlotInGroupRows(stats, layout, usedSlots, orderedLevels);
+        if (adj !== null) return { slotIndex: adj, warning: null };
+      }
+    }
+
+    // New group (or no existing slots): prefer dedicated empty row first, starting from khoang 01
+    const run = findBestRowRunForNewGroup(
+      1,
+      layout,
+      usedSlots,
+      orderedLevels,
+      primaryBandCount
+    );
+    if (run && run.length > 0) return { slotIndex: run[0], warning: null };
   }
 
   for (const idx of candidates) {
@@ -853,9 +1246,9 @@ export function suggestPutAwaySlotWithWarning(
 
 /**
  * Step 5 Put-away Algorithm (FIFO / LIFO / FEFO, enforcing single-lot-per-slot).
- * - FIFO (Khu A): khoang 01 -> cuối, dãy 01 -> cuối, tầng theo dải ABC (B dưới, A giữa, C trên).
- * - LIFO (Khu B): khoang 01 -> cuối, dãy 01 -> cuối, tầng theo trọng lượng (nặng dưới, nhẹ trên).
- * - FEFO (Khu C): khoang theo hạn sử dụng (gần cửa -> sâu), tầng theo dải ABC.
+ * - FIFO (Khu A): gom nhóm cùng giá trị theo khoang 01 -> cuối trên cùng dãy, tầng theo dải ABC.
+ * - LIFO (Khu B): nặng dưới nhẹ trên (bắt buộc), ưu tiên cùng dãy với nhóm giá trị.
+ * - FEFO (Khu C): khoang theo hạn sử dụng (gần cửa -> sâu), ưu tiên cùng dãy với nhóm giá trị, tầng theo dải ABC.
  */
 export function suggestPutAwaySlot(
   layout: WarehouseLayout,
@@ -866,7 +1259,8 @@ export function suggestPutAwaySlot(
   expiryDate?: string,
   existingPallets?: PalletRecord[],
   slotAssignments?: Map<string, number>,
-  palletWeight?: number
+  palletWeight?: number,
+  valueGroupKey?: string
 ): number | null {
   return suggestPutAwaySlotWithWarning(
     layout,
@@ -877,15 +1271,17 @@ export function suggestPutAwaySlot(
     expiryDate,
     existingPallets,
     slotAssignments,
-    palletWeight
+    palletWeight,
+    valueGroupKey
   ).slotIndex;
 }
 
 /**
  * Full 3D Auto-Slotting Engine:
- * - FIFO (Khu A): oldest first -> khoang 01 -> cuối, dãy 01 -> cuối, tầng theo dải ABC.
- * - LIFO (Khu B): heaviest first (tie-break earliest arrival) -> tầng thấp -> cao, khoang 01 -> cuối, dãy 01 -> cuối.
- * - FEFO (Khu C): earliest expiry first -> khoang 01 -> cuối, tầng theo dải ABC.
+ * - FIFO (Khu A): groups by value group (oldest group first), assigns each group contiguously along
+ *   consecutive columns within a dedicated row (spilling to adjacent row when > perRow) in its ABC tier band.
+ * - LIFO (Khu B): heaviest first (mandatory heavy-below / light-above), value group breaks ties and prefers same row.
+ * - FEFO (Khu C): earliest expiry first (mandatory near-to-far columns), value group keeps same-expiry items adjacent in same row.
  */
 export function arrangeWarehouseSlots(
   pallets: PalletRecord[],
@@ -897,42 +1293,134 @@ export function arrangeWarehouseSlots(
   const abcResult = computeAbcClassification(pallets);
   const inStock = pallets.filter((p) => !p.dateOut);
 
-  const sorted = [...inStock].sort((a, b) => {
-    if (zoneRule === 'LIFO') {
-      const wDiff = getPalletWeight(b) - getPalletWeight(a);
-      if (Math.abs(wDiff) > 1e-6) return wDiff;
-      return comparePalletsByRule(a, b, 'FIFO');
-    }
-    return comparePalletsByRule(a, b, zoneRule);
-  });
-
   const used = new Set<number>();
   const newSlotById = new Map<string, number>();
   const runningPallets: PalletRecord[] = [];
 
-  for (const p of sorted) {
-    const effAbc: AbcClass = p.abcClass || abcResult.classMap.get(p.id) || 'B';
-    const effStorage: StorageType = p.storageType || (zoneId === 'cold' ? 'cold' : 'normal');
-    const slot =
-      zoneRule === 'FEFO'
-        ? suggestPutAwaySlot(
+  if (zoneRule === 'FIFO') {
+    const groupMap = new Map<string, PalletRecord[]>();
+    for (const p of inStock) {
+      const k = getValueGroupKey(p);
+      let list = groupMap.get(k);
+      if (!list) {
+        list = [];
+        groupMap.set(k, list);
+      }
+      list.push(p);
+    }
+    const orderedGroups = Array.from(groupMap.entries())
+      .map(([key, items]) => ({
+        key,
+        items: [...items].sort((a, b) => comparePalletsByRule(a, b, 'FIFO')),
+      }))
+      .sort((a, b) => comparePalletsByRule(a.items[0], b.items[0], 'FIFO'));
+
+    for (const grp of orderedGroups) {
+      const lead = grp.items[0];
+      const effAbc: AbcClass = abcResult.classMap.get(lead.id) || 'B';
+      const effStorage: StorageType = lead.storageType || 'normal';
+      const orderedLevels = getOrderedLevelsForAbc(layout.levels, effAbc, effStorage);
+      const primaryBandCount = getPrimaryBandLevelCount(layout.levels, effAbc, effStorage);
+
+      let remaining = [...grp.items];
+      while (remaining.length > 0) {
+        const chunkLen = Math.min(remaining.length, layout.perRow);
+        const run = findBestRowRunForNewGroup(
+          chunkLen,
+          layout,
+          used,
+          orderedLevels,
+          primaryBandCount
+        );
+        if (run && run.length > 0) {
+          const take = Math.min(run.length, remaining.length);
+          for (let i = 0; i < take; i++) {
+            const p = remaining[i];
+            const slot = run[i];
+            used.add(slot);
+            newSlotById.set(p.id, slot);
+            runningPallets.push({ ...p, slotIndex: slot });
+          }
+          remaining = remaining.slice(take);
+        } else {
+          const p = remaining.shift()!;
+          const slot = suggestPutAwaySlot(
             layout,
             used,
-            effStorage,
-            'FEFO',
-            effAbc,
+            p.storageType || 'normal',
+            'FIFO',
+            abcResult.classMap.get(p.id) || effAbc,
             p.expiry,
             runningPallets,
-            newSlotById
-          )
-        : zoneRule === 'LIFO'
-        ? suggestPutAwaySlot(layout, used, 'normal', 'LIFO')
-        : suggestPutAwaySlot(layout, used, effStorage, 'FIFO', effAbc);
-
-    if (slot !== null) {
-      used.add(slot);
-      newSlotById.set(p.id, slot);
-      runningPallets.push({ ...p, slotIndex: slot });
+            newSlotById,
+            getPalletWeight(p),
+            grp.key
+          );
+          if (slot !== null) {
+            used.add(slot);
+            newSlotById.set(p.id, slot);
+            runningPallets.push({ ...p, slotIndex: slot });
+          }
+        }
+      }
+    }
+  } else if (zoneRule === 'LIFO') {
+    const sorted = [...inStock].sort((a, b) => {
+      const wDiff = getPalletWeight(b) - getPalletWeight(a);
+      if (Math.abs(wDiff) > 1e-6) return wDiff;
+      const gDiff = getValueGroupKey(a).localeCompare(getValueGroupKey(b));
+      if (gDiff !== 0) return gDiff;
+      return comparePalletsByRule(a, b, 'FIFO');
+    });
+    for (const p of sorted) {
+      const slot = suggestPutAwaySlot(
+        layout,
+        used,
+        'normal',
+        'LIFO',
+        abcResult.classMap.get(p.id) || 'B',
+        p.expiry,
+        runningPallets,
+        newSlotById,
+        getPalletWeight(p),
+        getValueGroupKey(p)
+      );
+      if (slot !== null) {
+        used.add(slot);
+        newSlotById.set(p.id, slot);
+        runningPallets.push({ ...p, slotIndex: slot });
+      }
+    }
+  } else {
+    // FEFO (Khu C): expiry ascending (mandatory), then value group, then arrival order
+    const sorted = [...inStock].sort((a, b) => {
+      const expA = a.expiry || '9999-12-31';
+      const expB = b.expiry || '9999-12-31';
+      if (expA !== expB) return expA.localeCompare(expB);
+      const gDiff = getValueGroupKey(a).localeCompare(getValueGroupKey(b));
+      if (gDiff !== 0) return gDiff;
+      return comparePalletsByRule(a, b, 'FIFO');
+    });
+    for (const p of sorted) {
+      const effAbc: AbcClass = abcResult.classMap.get(p.id) || 'B';
+      const effStorage: StorageType = p.storageType || (zoneId === 'cold' ? 'cold' : 'normal');
+      const slot = suggestPutAwaySlot(
+        layout,
+        used,
+        effStorage,
+        'FEFO',
+        effAbc,
+        p.expiry,
+        runningPallets,
+        newSlotById,
+        getPalletWeight(p),
+        getValueGroupKey(p)
+      );
+      if (slot !== null) {
+        used.add(slot);
+        newSlotById.set(p.id, slot);
+        runningPallets.push({ ...p, slotIndex: slot });
+      }
     }
   }
 
@@ -942,108 +1430,20 @@ export function arrangeWarehouseSlots(
     const assignedAbc = abcResult.classMap.get(p.id);
     return {
       ...p,
-      abcClass: p.abcClass || assignedAbc,
+      abcClass: assignedAbc,
       slotIndex: typeof assignedSlot === 'number' ? assignedSlot : p.slotIndex,
     };
   });
-}
-
-function findContiguousSlotsForGroup(
-  count: number,
-  layout: WarehouseLayout,
-  usedSlots: Set<number>,
-  storageType: StorageType,
-  zoneRule: WarehouseRule,
-  abcClass: AbcClass,
-  expiryDate?: string,
-  existingPallets?: PalletRecord[],
-  slotAssignments?: Map<string, number>
-): number[] | null {
-  if (count <= 1 || zoneRule === 'LIFO' || layout.numRows < count || layout.total <= 0) {
-    return null;
-  }
-
-  const orderedLevels = getOrderedLevelsForAbc(layout.levels, abcClass, storageType);
-  const colAsc = Array.from({ length: layout.perRow }, (_, c) => c);
-
-  let minCol = 0;
-  let maxCol = layout.perRow - 1;
-  if (zoneRule === 'FEFO' && existingPallets && existingPallets.length > 0) {
-    const newExp = expiryDate && expiryDate.trim() ? expiryDate.trim() : '9999-12-31';
-    let maxEarlierCol = -1;
-    let minLaterCol = layout.perRow;
-    let hasPositioned = false;
-    for (const p of existingPallets) {
-      if (p.dateOut) continue;
-      const sIdx = slotAssignments ? slotAssignments.get(p.id) : p.slotIndex;
-      if (typeof sIdx !== 'number' || sIdx < 0 || sIdx >= layout.total) continue;
-      if (!usedSlots.has(sIdx)) continue;
-      const { col: pCol } = slotIndexToRCL(sIdx, layout);
-      const pExp = p.expiry && p.expiry.trim() ? p.expiry.trim() : '9999-12-31';
-      hasPositioned = true;
-      if (pExp < newExp && pCol > maxEarlierCol) maxEarlierCol = pCol;
-      else if (pExp > newExp && pCol < minLaterCol) minLaterCol = pCol;
-    }
-    if (hasPositioned && maxEarlierCol + 1 <= minLaterCol - 1) {
-      minCol = maxEarlierCol + 1;
-      maxCol = minLaterCol - 1;
-    } else if (hasPositioned) {
-      return null;
-    }
-  }
-
-  const tryFindInOrder = (lvlFirst: boolean): number[] | null => {
-    if (lvlFirst) {
-      for (const lvl of orderedLevels) {
-        for (const col of colAsc) {
-          if (col < minCol || col > maxCol) continue;
-          for (let startRow = 0; startRow <= layout.numRows - count; startRow++) {
-            const run: number[] = [];
-            let ok = true;
-            for (let k = 0; k < count; k++) {
-              const sIdx = rclToSlotIndex(startRow + k, col, lvl, layout);
-              if (usedSlots.has(sIdx)) {
-                ok = false;
-                break;
-              }
-              run.push(sIdx);
-            }
-            if (ok) return run;
-          }
-        }
-      }
-    } else {
-      for (const col of colAsc) {
-        if (col < minCol || col > maxCol) continue;
-        for (const lvl of orderedLevels) {
-          for (let startRow = 0; startRow <= layout.numRows - count; startRow++) {
-            const run: number[] = [];
-            let ok = true;
-            for (let k = 0; k < count; k++) {
-              const sIdx = rclToSlotIndex(startRow + k, col, lvl, layout);
-              if (usedSlots.has(sIdx)) {
-                ok = false;
-                break;
-              }
-              run.push(sIdx);
-            }
-            if (ok) return run;
-          }
-        }
-      }
-    }
-    return null;
-  };
-
-  return tryFindInOrder(zoneRule === 'FIFO');
 }
 
 /**
  * Batch put-away assignment that:
  * 1. Computes ABC classification ONCE across existing in-stock pallets + the entire incoming batch.
  * 2. Never moves existing pallets.
- * 3. Places pallets from the same lot/SKU together on the same tier & khoang with ascending rows
- *    when a contiguous free run is available (FIFO/FEFO), otherwise sequentially by zone rule.
+ * 3. Clusters pallets with the same value group (`getValueGroupKey`) contiguously along consecutive
+ *    columns inside the same row (FIFO/FEFO), preferring an existing group's row first, otherwise
+ *    selecting the first dedicated row with enough contiguous columns near the dock.
+ * 4. Strictly preserves LIFO weight rules and FEFO expiry-column rules.
  */
 export function assignBatchPutAwaySlots(
   existingPallets: PalletRecord[],
@@ -1091,7 +1491,7 @@ export function assignBatchPutAwaySlots(
   const slotByIncomingId = new Map<string, number>();
   let warning: string | null = null;
 
-  // Group in-stock incoming pallets needing a slot by lot/SKU while preserving order
+  // Group in-stock incoming pallets needing a slot by value group while preserving order
   const groupOrder: string[] = [];
   const groups = new Map<string, PalletRecord[]>();
   for (const np of prepared) {
@@ -1108,7 +1508,7 @@ export function assignBatchPutAwaySlots(
       runningPallets.push(np);
       continue;
     }
-    const key = getAbcGroupKey(np);
+    const key = getValueGroupKey(np);
     let g = groups.get(key);
     if (!g) {
       g = [];
@@ -1121,45 +1521,92 @@ export function assignBatchPutAwaySlots(
   for (const key of groupOrder) {
     const grp = groups.get(key)!;
     const lead = grp[0];
-    const effAbc: AbcClass = lead.abcClass || batchAbc.classMap.get(lead.id) || 'B';
+    const effAbc: AbcClass = batchAbc.classMap.get(lead.id) || 'B';
     const effStorage: StorageType = lead.storageType || zoneMeta.defaultStorageType;
+    const orderedLevels = getOrderedLevelsForAbc(layout.levels, effAbc, effStorage);
+    const primaryBandCount = getPrimaryBandLevelCount(layout.levels, effAbc, effStorage);
 
-    // Try placing same-lot/SKU pallets side-by-side in the same tier & khoang
-    const contiguous =
-      grp.length > 1 && zoneRule !== 'LIFO'
-        ? findContiguousSlotsForGroup(
-            grp.length,
-            layout,
-            used,
-            effStorage,
-            zoneRule,
-            effAbc,
-            lead.expiry,
-            runningPallets,
-            runningSlotMap
-          )
-        : null;
+    const existingStats = collectGroupStatsOnRack(
+      key,
+      layout,
+      used,
+      runningPallets,
+      runningSlotMap
+    );
 
-    grp.forEach((np, i) => {
-      const npAbc: AbcClass = np.abcClass || batchAbc.classMap.get(np.id) || effAbc;
-      const npStorage: StorageType = np.storageType || zoneMeta.defaultStorageType;
-      let targetSlot: number | null = contiguous ? contiguous[i] : null;
-
-      if (targetSlot === null) {
-        const res = suggestPutAwaySlotWithWarning(
+    if (zoneRule === 'FIFO' && existingStats.length === 0) {
+      // New group in FIFO: assign contiguously along columns in a dedicated clean row
+      let remaining = [...grp];
+      while (remaining.length > 0) {
+        const chunkLen = Math.min(remaining.length, layout.perRow);
+        const run = findBestRowRunForNewGroup(
+          chunkLen,
           layout,
           used,
-          npStorage,
-          zoneRule,
-          npAbc,
-          np.expiry,
-          runningPallets,
-          runningSlotMap,
-          getPalletWeight(np)
+          orderedLevels,
+          primaryBandCount
         );
-        targetSlot = res.slotIndex;
-        if (res.warning) warning = res.warning;
+        if (run && run.length > 0) {
+          const take = Math.min(run.length, remaining.length);
+          for (let i = 0; i < take; i++) {
+            const np = remaining[i];
+            const targetSlot = run[i];
+            used.add(targetSlot);
+            runningSlotMap.set(np.id, targetSlot);
+            slotByIncomingId.set(np.id, targetSlot);
+            runningPallets.push({ ...np, slotIndex: targetSlot });
+          }
+          remaining = remaining.slice(take);
+        } else {
+          const np = remaining.shift()!;
+          const npAbc: AbcClass = batchAbc.classMap.get(np.id) || effAbc;
+          const res = suggestPutAwaySlotWithWarning(
+            layout,
+            used,
+            np.storageType || zoneMeta.defaultStorageType,
+            'FIFO',
+            npAbc,
+            np.expiry,
+            runningPallets,
+            runningSlotMap,
+            getPalletWeight(np),
+            key
+          );
+          let targetSlot = res.slotIndex;
+          if (targetSlot === null && layout.total > 0) {
+            let cursor = 0;
+            while (used.has(cursor) && cursor < layout.total) cursor++;
+            targetSlot = cursor < layout.total ? cursor : null;
+          }
+          if (targetSlot !== null) {
+            used.add(targetSlot);
+            runningSlotMap.set(np.id, targetSlot);
+            slotByIncomingId.set(np.id, targetSlot);
+            runningPallets.push({ ...np, slotIndex: targetSlot });
+          }
+        }
       }
+      continue;
+    }
+
+    // Existing group in FIFO, or any group in LIFO / FEFO: place one-by-one using rule + group preference
+    for (const np of grp) {
+      const npAbc: AbcClass = batchAbc.classMap.get(np.id) || effAbc;
+      const npStorage: StorageType = np.storageType || zoneMeta.defaultStorageType;
+      const res = suggestPutAwaySlotWithWarning(
+        layout,
+        used,
+        npStorage,
+        zoneRule,
+        npAbc,
+        np.expiry,
+        runningPallets,
+        runningSlotMap,
+        getPalletWeight(np),
+        key
+      );
+      let targetSlot = res.slotIndex;
+      if (res.warning) warning = res.warning;
 
       if (targetSlot === null && layout.total > 0) {
         let cursor = 0;
@@ -1173,7 +1620,7 @@ export function assignBatchPutAwaySlots(
         slotByIncomingId.set(np.id, targetSlot);
         runningPallets.push({ ...np, slotIndex: targetSlot });
       }
-    });
+    }
   }
 
   const assigned = prepared.map((np) => {
@@ -1181,6 +1628,7 @@ export function assignBatchPutAwaySlots(
     const assignedSlot = slotByIncomingId.get(np.id);
     return {
       ...np,
+      abcClass: batchAbc.classMap.get(np.id),
       slotIndex: typeof assignedSlot === 'number' ? assignedSlot : np.slotIndex,
     };
   });

@@ -2143,9 +2143,19 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               {selectedPallet.qty} {selectedPallet.unit} ·{' '}
               {(selectedPallet.qty * (selectedPallet.unitWeight || 0)).toLocaleString('vi-VN')} kg ·{' '}
               <span className="text-[#0f766e] font-semibold">
-                Nhóm {abcResult.classMap.get(selectedPallet.id) || selectedPallet.abcClass || 'C'}
+                Nhóm {abcResult.classMap.get(selectedPallet.id) || 'C'}
               </span>
             </div>
+            {(() => {
+              const lotVal = abcResult.lotValueMap?.get(selectedPallet.id);
+              const lotPct = abcResult.lotValuePctMap?.get(selectedPallet.id);
+              if (typeof lotVal !== 'number' || typeof lotPct !== 'number') return null;
+              return (
+                <div className="text-[11px] font-mono-tabular text-[#475569]">
+                  Giá trị lô: {lotVal.toLocaleString('vi-VN')} VNĐ ({lotPct.toFixed(1)}% tổng)
+                </div>
+              );
+            })()}
             {(selectedPallet.lotNumber || selectedPallet.lpnCode) && (
               <div className="text-[11px] font-mono-tabular text-[#64748b] space-y-0.5 pt-1.5 border-t border-[#e2e8f0]">
                 {selectedPallet.lotNumber && (
