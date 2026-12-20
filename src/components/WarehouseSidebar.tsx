@@ -19,7 +19,7 @@ import {
   rclToSlotIndex,
   slotIndexToRCL,
 } from '../utils/warehouseMath';
-import { ArrowRightLeft, Layers, Search, X } from 'lucide-react';
+import { ArrowRightLeft, Search, X } from 'lucide-react';
 import { getCategoryLabel } from '../utils/gs1Barcode';
 
 interface WarehouseSidebarProps {
@@ -31,7 +31,6 @@ interface WarehouseSidebarProps {
   onUpdateParams: (next: WarehouseParams) => void;
   onHighlightSlot: (slotIdx: number | null, label: string | null, palletId: string | null) => void;
   onRelocateByLocation: (palletId: string, toSlot: number) => void;
-  onAutoArrangeAbc: () => void;
 }
 
 export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
@@ -43,7 +42,6 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
   onUpdateParams,
   onHighlightSlot,
   onRelocateByLocation,
-  onAutoArrangeAbc,
 }) => {
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
   const zoneMeta = WAREHOUSE_ZONES[zoneId];
@@ -231,7 +229,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
         </p>
       </div>
 
-      {/* Phân tích ABC (80/20) & Sắp xếp kệ */}
+      {/* Phân tích ABC (80/20) */}
       <section className="pt-4 border-t border-[#eef2f6] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-[#0f766e]">
@@ -287,14 +285,6 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
             Khu B (LIFO) xếp theo trọng lượng: nặng dưới, nhẹ trên (không dùng ABC chọn tầng).
           </p>
         )}
-        <button
-          type="button"
-          onClick={onAutoArrangeAbc}
-          className="w-full bg-[#f0fdfa] hover:bg-[#ccfbf1] border border-[#99f6e4] text-[#0f766e] rounded-lg py-2 px-3 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-        >
-          <Layers className="w-3.5 h-3.5" />
-          Sắp xếp kệ 3D ({zoneMeta.rule})
-        </button>
       </section>
 
       {/* Tìm pallet / vị trí */}

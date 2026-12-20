@@ -88,6 +88,8 @@ export interface PalletRecord {
   sealPhotos?: UploadedFileItem[];
   /** Explicit 3D rack slot index (0 .. capacity-1). Updated whenever moved in 3D. */
   slotIndex?: number;
+  /** True when user manually placed/moved this pallet off the recommended slot; auto-sync preserves it until next sync event. */
+  slotLocked?: boolean;
 
   // WMS SOP-WMS-01 & ABC Lot / LPN fields
   skuCode?: string;
@@ -212,6 +214,7 @@ export type ColorViewMode = 'level' | 'lotStatus' | 'abc';
 export interface PalletMoveCommand {
   id: string;
   kind: 'relocate' | 'inbound' | 'outbound';
+  source?: 'putaway';
   palletId: string;
   palletCode: string;
   palletName: string;

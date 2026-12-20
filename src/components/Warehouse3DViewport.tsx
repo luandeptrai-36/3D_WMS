@@ -13,8 +13,11 @@ import {
   WarehouseZoneId,
 } from '../types/warehouse';
 import {
+  DEFAULT_PARAMS,
   LEVEL_COLORS,
+  WAREHOUSE_ZONES,
   computeAbcClassification,
+  computeLayout,
   getAisleOffsetForRow,
   getDockWorldPos,
   getPalletCargoColorHex,
@@ -84,6 +87,51 @@ const _dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _rayHit = new THREE.Vector3();
 
 const TRUCK_BED_Y = 0.78;
+const RACK_OPACITY_STORAGE_KEY = 'khovand3d_rack_opacity';
+const DEFAULT_RACK_OPACITY = 0.35;
+
+function loadInitialRackOpacity(): number {
+  try {
+    const raw = localStorage.getItem(RACK_OPACITY_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = parseFloat(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.min(1, Math.max(0.1, parsed));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_RACK_OPACITY;
+}
+
+function computeRackDensity(p: WarehouseParams, l: WarehouseLayout): number {
+  if (l.numRows <= 0 || l.perRow <= 0 || l.levels <= 0) return 0;
+  const area = Math.max(1, p.L * p.W);
+  const uprightCount = l.numRows * (l.perRow + 1) * 2;
+  const beamCount = l.numRows * l.perRow * l.levels * 2;
+  return (uprightCount + beamCount) / area;
+}
+
+const DENSITY_REF = computeRackDensity(DEFAULT_PARAMS, computeLayout(DEFAULT_PARAMS));
+
+function computeEmptyMatOpacity(effectiveOpacity: number, isTargetSelection: boolean): number {
+  const baseOpacity = isTargetSelection ? 0.55 : 0.16;
+  const scaled = Math.min(1, baseOpacity * (effectiveOpacity / DEFAULT_RACK_OPACITY));
+  return isTargetSelection ? Math.max(0.35, scaled) : Math.max(0.02, scaled);
+}
+
+function computeEffectiveRackOpacity(
+  userOpacity: number,
+  p: WarehouseParams,
+  l: WarehouseLayout
+): number {
+  const density = computeRackDensity(p, l);
+  if (density <= 0 || DENSITY_REF <= 0) {
+    return Math.min(1, Math.max(0.12, userOpacity));
+  }
+  return Math.min(1, Math.max(0.12, (userOpacity * DENSITY_REF) / density));
+}
 
 interface Waypoint {
   pos: THREE.Vector3;
@@ -135,6 +183,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('select');
   const [pickingDestinationFor, setPickingDestinationFor] = useState<string | null>(null);
   const [showRacks, setShowRacks] = useState(true);
+  const [rackOpacity, setRackOpacity] = useState<number>(loadInitialRackOpacity);
   const [simPlaying, setSimPlaying] = useState(false);
   const [simSpeed, setSimSpeed] = useState<1 | 2 | 4>(1);
   const [dockCollapsed, setDockCollapsed] = useState(true);
@@ -203,6 +252,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     interactionMode,
     pickingDestinationFor,
     showRacks,
+    rackOpacity,
     simPlaying,
     simSpeed,
     dragLevelOffset,
@@ -221,6 +271,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     interactionMode,
     pickingDestinationFor,
     showRacks,
+    rackOpacity,
     simPlaying,
     simSpeed,
     dragLevelOffset,
@@ -256,6 +307,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     applyPreset: (preset: CameraPreset) => void;
     flyToSlot: (slotIdx: number) => void;
     rebuildScene: () => void;
+    updateRackOpacity: (nextOpacity: number) => void;
     resetAnimations: () => void;
     requestRender: () => void;
   } | null>(null);
@@ -381,8 +433,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     // Drag preview helpers
     const dragSnapBox = new THREE.LineSegments(
       new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
-      new THREE.LineBasicMaterial({ color: 0x22d3ee })
+      new THREE.LineBasicMaterial({ color: 0x22d3ee, depthWrite: false })
     );
+    dragSnapBox.renderOrder = 6;
     dragSnapBox.visible = false;
     dynamicGroup.add(dragSnapBox);
 
@@ -390,6 +443,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     let woodInst: THREE.InstancedMesh | null = null;
     let cargoInst: THREE.InstancedMesh | null = null;
     let emptyInst: THREE.InstancedMesh | null = null;
+    let uprightInstRef: THREE.InstancedMesh | null = null;
+    let uprightMatRef: THREE.MeshStandardMaterial | null = null;
+    let beamMatRef: THREE.MeshStandardMaterial | null = null;
+    let emptyMatRef: THREE.MeshBasicMaterial | null = null;
     let slotHitBoxes: THREE.InstancedMesh | null = null;
     let highlightSprite: THREE.Sprite | null = null;
     let occupiedSlotToPallet = new Map<number, PalletRecord>();
@@ -571,11 +628,65 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       }
     }
 
+    function applyRackOpacity(opacity: number) {
+      const clamped = Math.min(1, Math.max(0.1, opacity));
+      stateRef.current.rackOpacity = clamped;
+      const {
+        params: p,
+        layout: l,
+        pickingDestinationFor: pickingFor,
+        interactionMode: mode,
+      } = stateRef.current;
+      const effOpacity = computeEffectiveRackOpacity(clamped, p, l);
+      const isTargetSelection = !!pickingFor || mode === 'drag';
+      const emptyOpacity = computeEmptyMatOpacity(effOpacity, isTargetSelection);
+
+      if (uprightMatRef) {
+        uprightMatRef.transparent = true;
+        uprightMatRef.depthWrite = false;
+        uprightMatRef.opacity = effOpacity;
+        uprightMatRef.needsUpdate = true;
+      }
+      if (uprightInstRef) {
+        uprightInstRef.castShadow = !isSoftwareGl && effOpacity >= 0.75;
+      }
+      if (beamMatRef) {
+        beamMatRef.transparent = true;
+        beamMatRef.depthWrite = false;
+        beamMatRef.opacity = effOpacity;
+        beamMatRef.needsUpdate = true;
+      }
+      if (emptyMatRef) {
+        emptyMatRef.transparent = true;
+        emptyMatRef.depthWrite = false;
+        emptyMatRef.opacity = emptyOpacity;
+        emptyMatRef.needsUpdate = true;
+      }
+    }
+
     function rebuildStaticAndRacks() {
       disposeGroupChildren(staticGroup);
       disposeGroupChildren(rackGroup);
+      uprightInstRef = null;
+      uprightMatRef = null;
+      beamMatRef = null;
 
-      const { params: p, layout: l, showRacks: racksVisible } = stateRef.current;
+      const {
+        zoneId: curZoneId,
+        params: p,
+        layout: l,
+        showRacks: racksVisible,
+        rackOpacity: curRackOpacity,
+      } = stateRef.current;
+      const curDensity = computeRackDensity(p, l);
+      const curEffectiveOpacity = computeEffectiveRackOpacity(curRackOpacity, p, l);
+      console.debug('[Warehouse3DViewport] Rebuild scene rack opacity:', {
+        zone: WAREHOUSE_ZONES[curZoneId].label,
+        density: Number(curDensity.toFixed(4)),
+        density_ref: Number(DENSITY_REF.toFixed(4)),
+        rackOpacity: curRackOpacity,
+        effectiveOpacity: Number(curEffectiveOpacity.toFixed(4)),
+      });
       const L = Math.max(2, p.L);
       const W = Math.max(2, p.W);
       const H = Math.max(2, p.H);
@@ -707,14 +818,21 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const uprightCount = l.numRows * (l.perRow + 1) * 2;
         const beamCount = l.numRows * l.perRow * l.levels * 2;
 
+        const initialEffOpacity = computeEffectiveRackOpacity(curRackOpacity, p, l);
         const uprightGeo = new THREE.BoxGeometry(0.08, rackHeight, 0.08);
         const uprightMat = new THREE.MeshStandardMaterial({
           color: 0x334155,
           roughness: 0.42,
           metalness: 0.72,
+          transparent: true,
+          opacity: initialEffOpacity,
+          depthWrite: false,
         });
         const uprightInst = new THREE.InstancedMesh(uprightGeo, uprightMat, uprightCount);
-        uprightInst.castShadow = !isSoftwareGl;
+        uprightInst.castShadow = !isSoftwareGl && initialEffOpacity >= 0.75;
+        uprightInst.renderOrder = 0;
+        uprightInstRef = uprightInst;
+        uprightMatRef = uprightMat;
 
         const beamLen = p.plL * 0.98;
         const beamGeo = l.alongLength
@@ -724,8 +842,15 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           color: 0x0f766e,
           roughness: 0.45,
           metalness: 0.45,
+          transparent: true,
+          opacity: initialEffOpacity,
+          depthWrite: false,
         });
         const beamInst = new THREE.InstancedMesh(beamGeo, beamMat, beamCount);
+        beamInst.renderOrder = 0;
+        beamMatRef = beamMat;
+
+        applyRackOpacity(curRackOpacity);
 
         let uIdx = 0;
         let bIdx = 0;
@@ -781,6 +906,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       woodInst = null;
       cargoInst = null;
       emptyInst = null;
+      emptyMatRef = null;
       slotHitBoxes = null;
       if (highlightSprite) {
         dynamicGroup.remove(highlightSprite);
@@ -797,6 +923,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         pickingDestinationFor: pickingFor,
         interactionMode: mode,
         colorViewMode: cMode,
+        rackOpacity: curRackOpacity,
       } = stateRef.current;
 
       if (
@@ -832,6 +959,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         metalness: 0.02,
       });
       woodInst = new THREE.InstancedMesh(woodGeo, woodMat, instCount);
+      woodInst.renderOrder = 3;
 
       const cargoGeo = new THREE.BoxGeometry(dims.dx * 0.92, cargoH, dims.dz * 0.92);
       const cargoMat = new THREE.MeshStandardMaterial({
@@ -842,16 +970,22 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       cargoInst = new THREE.InstancedMesh(cargoGeo, cargoMat, instCount);
       cargoInst.castShadow = !isSoftwareGl;
       cargoInst.receiveShadow = true;
+      cargoInst.renderOrder = 4;
 
       const emptyGeo = new THREE.BoxGeometry(dims.dx * 0.88, dims.dy * 0.86, dims.dz * 0.88);
       const isTargetSelection = !!pickingFor || mode === 'drag';
+      const initialEmptyEffOpacity = computeEffectiveRackOpacity(curRackOpacity, p, l);
       const emptyMat = new THREE.MeshBasicMaterial({
         color: isTargetSelection ? 0x22d3ee : 0x3b424b,
         wireframe: true,
         transparent: true,
-        opacity: isTargetSelection ? 0.55 : 0.16,
+        opacity: computeEmptyMatOpacity(initialEmptyEffOpacity, isTargetSelection),
+        depthWrite: false,
       });
       emptyInst = new THREE.InstancedMesh(emptyGeo, emptyMat, instCount);
+      emptyInst.renderOrder = 1;
+      emptyMatRef = emptyMat;
+      applyRackOpacity(curRackOpacity);
 
       // Invisible unified raycast proxy boxes for reliable hover/click on both occupied & empty slots
       const hitGeo = new THREE.BoxGeometry(dims.dx, dims.dy, dims.dz);
@@ -1282,13 +1416,15 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         });
         const beaconBox = new THREE.Mesh(boxGeo, slotBeaconMat);
         beaconBox.position.copy(pos);
+        beaconBox.renderOrder = 5;
         motionVisualGroup.add(beaconBox);
 
         const beaconEdges = new THREE.LineSegments(
           new THREE.EdgesGeometry(boxGeo),
-          new THREE.LineBasicMaterial({ color: accentHex })
+          new THREE.LineBasicMaterial({ color: accentHex, depthWrite: false })
         );
         beaconEdges.position.copy(pos);
+        beaconEdges.renderOrder = 6;
         motionVisualGroup.add(beaconEdges);
 
         const badgeText =
@@ -1308,9 +1444,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const dstGeo = new THREE.BoxGeometry(dims.dx * 1.04, dims.dy * 1.04, dims.dz * 1.04);
         const dstEdges = new THREE.LineSegments(
           new THREE.EdgesGeometry(dstGeo),
-          new THREE.LineBasicMaterial({ color: 0x22d3ee })
+          new THREE.LineBasicMaterial({ color: 0x22d3ee, depthWrite: false })
         );
         dstEdges.position.copy(pos);
+        dstEdges.renderOrder = 6;
         motionVisualGroup.add(dstEdges);
         const dstSpr = createLabelSprite(
           `ĐẶT VÀO · ${locLabel(row, col, lvl, stateRef.current.zoneId)}`,
@@ -1668,17 +1805,27 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     domEl.addEventListener('pointermove', onPointerMove);
     domEl.addEventListener('pointerup', onPointerUp);
 
-    // ResizeObserver for container
+    // ResizeObserver for container (deferred via rAF to avoid ResizeObserver loop notifications)
+    let resizeRafId = 0;
+    let lastW = 0;
+    let lastH = 0;
     const resize = () => {
+      resizeRafId = 0;
+      if (disposed) return;
       const w = container.clientWidth;
       const h = container.clientHeight;
-      if (w < 10 || h < 10) return;
+      if (w < 10 || h < 10 || (w === lastW && h === lastH)) return;
+      lastW = w;
+      lastH = h;
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       requestRender();
     };
-    const ro = new ResizeObserver(resize);
+    const ro = new ResizeObserver(() => {
+      if (resizeRafId) return;
+      resizeRafId = window.requestAnimationFrame(resize);
+    });
     ro.observe(container);
 
     // Build initial scene
@@ -1964,6 +2111,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         if (!activeAnim) positionVehiclesIdle();
         requestRender();
       },
+      updateRackOpacity: (nextOpacity: number) => {
+        applyRackOpacity(nextOpacity);
+        requestRender();
+      },
       resetAnimations: () => {
         if (activeAnim) {
           dynamicGroup.remove(activeAnim.palletMesh);
@@ -1987,6 +2138,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
+      if (resizeRafId) cancelAnimationFrame(resizeRafId);
       clearTimeout(frameId);
       ro.disconnect();
       domEl.removeEventListener('pointerdown', onPointerDown);
@@ -2027,6 +2179,16 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     selectedPalletId,
     colorViewMode,
   ]);
+
+  // Persist & apply rack opacity directly to existing materials without rebuilding the scene
+  useEffect(() => {
+    try {
+      localStorage.setItem(RACK_OPACITY_STORAGE_KEY, String(rackOpacity));
+    } catch {
+      // ignore storage errors
+    }
+    engineRef.current?.updateRackOpacity(rackOpacity);
+  }, [rackOpacity]);
 
   // Fly camera ONLY on explicit locate requests (never auto-zoom during inbound/outbound or 3D clicks)
   useEffect(() => {
@@ -2293,6 +2455,26 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   <Layers className="w-3.5 h-3.5" />
                   <span>Khung kệ</span>
                 </button>
+                {showRacks && (
+                  <div className="px-2 py-1.5 rounded-md border border-[#cbd5e1]/80 bg-white/70 space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-[#334155]">
+                      <span>Độ mờ kệ</span>
+                      <span className="font-mono-tabular font-semibold text-[#0f766e]">
+                        {Math.round(rackOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1}
+                      step={0.01}
+                      value={rackOpacity}
+                      onChange={(e) => setRackOpacity(Number(e.target.value))}
+                      aria-label="Độ mờ kệ"
+                      className="w-full h-1.5 accent-[#0f766e] cursor-pointer"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="h-px bg-[#cbd5e1]/70" />

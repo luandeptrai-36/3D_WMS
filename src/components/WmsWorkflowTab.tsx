@@ -18,15 +18,13 @@ import {
   fmtDate,
   fmtVND,
   generateStandardLotCode,
-  getPalletWeight,
-  getValueGroupKey,
   locLabel,
   nextLotSequenceForDay,
   nowLocalISO,
   palletStatus,
   rclToSlotIndex,
   slotIndexToRCL,
-  suggestPutAwaySlotWithWarning,
+  suggestEmptyPutAwaySlotForPallet,
   todayISO,
 } from '../utils/warehouseMath';
 import {
@@ -53,6 +51,8 @@ import {
 } from '../utils/gs1Barcode';
 import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
 
+export type WmsSubTab = 'asn' | 'qc_lpn' | 'putaway' | 'cycle' | 'trace_sop';
+
 interface WmsWorkflowTabProps {
   zoneId: WarehouseZoneId;
   pallets: PalletRecord[];
@@ -61,13 +61,18 @@ interface WmsWorkflowTabProps {
   ioRecords: IoRecord[];
   layout: WarehouseLayout;
   slotAssignments: Map<string, number>;
+  subTab?: WmsSubTab;
+  onSubTabChange?: (next: WmsSubTab) => void;
+  putAwayReturnNotice?: { id: string; text: string } | null;
+  onClearPutAwayReturnNotice?: () => void;
   onAddAsn: (asn: AsnRecord) => void;
   onUpdateAsn: (asn: AsnRecord) => void;
   onFinalizeAsnToPallets: (asn: AsnRecord, createdPallets: PalletRecord[]) => void;
   onConfirmPutAway3D: (
     palletId: string,
     targetSlot: number,
-    actor: string
+    actor: string,
+    lockSlot?: boolean
   ) => void;
   onAddCycleCount: (task: CycleCountTask) => void;
   onUpdateCycleCount: (task: CycleCountTask, adjustedQty?: number) => void;
@@ -75,8 +80,6 @@ interface WmsWorkflowTabProps {
   onLocateIn3D: (palletId: string) => void;
   onEnqueueMove: (cmd: Omit<PalletMoveCommand, 'id'>) => void;
 }
-
-type WmsSubTab = 'asn' | 'qc_lpn' | 'putaway' | 'cycle' | 'trace_sop';
 
 export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   zoneId,
@@ -86,6 +89,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   ioRecords,
   layout,
   slotAssignments,
+  subTab: controlledSubTab,
+  onSubTabChange,
+  putAwayReturnNotice,
+  onClearPutAwayReturnNotice,
   onAddAsn,
   onUpdateAsn,
   onFinalizeAsnToPallets,
@@ -98,7 +105,12 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const zoneMeta = WAREHOUSE_ZONES[zoneId];
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
 
-  const [subTab, setSubTab] = useState<WmsSubTab>('asn');
+  const [internalSubTab, setInternalSubTab] = useState<WmsSubTab>('asn');
+  const subTab = controlledSubTab ?? internalSubTab;
+  const setSubTab = (next: WmsSubTab) => {
+    if (onSubTabChange) onSubTabChange(next);
+    else setInternalSubTab(next);
+  };
 
   // Step 1 ASN Form State
   const initialCat = defaultCategoryForZone(zoneId);
@@ -558,9 +570,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     slotAssignments.forEach((sIdx, pid) => {
       if (activePutAwayPallet && pid === activePutAwayPallet.id) return;
       const pal = palletById.get(pid);
-      if (!pal) return;
-      // Ignore staging pallets that haven't been assigned an explicit slot yet
-      if (pal.putAwayVerified === false && typeof pal.slotIndex !== 'number') return;
+      if (!pal || pal.putAwayVerified === false) return;
       map.set(sIdx, pal);
     });
     return map;
@@ -588,42 +598,64 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     return list;
   }, [layout, occupiedPutAwaySlots, zoneId]);
 
+  const availableRows = useMemo(() => {
+    const set = new Set<number>();
+    for (const s of availablePutAwaySlots) set.add(s.row);
+    return Array.from(set).sort((a, b) => a - b);
+  }, [availablePutAwaySlots]);
+
+  const availableCols = useMemo(() => {
+    const set = new Set<number>();
+    for (const s of availablePutAwaySlots) {
+      if (pickRow === '' || s.row === pickRow) set.add(s.col);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [availablePutAwaySlots, pickRow]);
+
+  const availableLvls = useMemo(() => {
+    const set = new Set<number>();
+    for (const s of availablePutAwaySlots) {
+      if ((pickRow === '' || s.row === pickRow) && (pickCol === '' || s.col === pickCol)) {
+        set.add(s.lvl);
+      }
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [availablePutAwaySlots, pickRow, pickCol]);
+
   const recommendedPutAwaySlot = useMemo(() => {
-    if (!activePutAwayPallet) return null;
-    const used = new Set<number>();
-    occupiedPutAwaySlots.forEach((_, sIdx) => used.add(sIdx));
-    const { slotIndex: opt, warning } = suggestPutAwaySlotWithWarning(
-      layout,
-      used,
-      activePutAwayPallet.storageType || zoneMeta.defaultStorageType,
-      zoneMeta.rule,
-      activePutAwayAbc,
-      activePutAwayPallet.expiry,
+    if (!activePutAwayPallet || layout.total <= 0) return null;
+    const occupiedSet = new Set<number>(occupiedPutAwaySlots.keys());
+    const opt = suggestEmptyPutAwaySlotForPallet(
       pallets,
-      slotAssignments,
-      getPalletWeight(activePutAwayPallet),
-      getValueGroupKey(activePutAwayPallet)
+      activePutAwayPallet.id,
+      layout,
+      zoneId,
+      occupiedSet
     );
-    if (opt === null) return null;
+    if (typeof opt !== 'number') return null;
     const { row, col, lvl } = slotIndexToRCL(opt, layout);
-    return { slotIdx: opt, label: locLabel(row, col, lvl, zoneId), warning };
-  }, [
-    activePutAwayPallet,
-    activePutAwayAbc,
-    occupiedPutAwaySlots,
-    layout,
-    zoneMeta,
-    pallets,
-    slotAssignments,
-    zoneId,
-  ]);
+    return { slotIdx: opt, label: locLabel(row, col, lvl, zoneId), warning: null as string | null };
+  }, [activePutAwayPallet, layout, occupiedPutAwaySlots, pallets, zoneId]);
 
   useEffect(() => {
     setPickRow('');
     setPickCol('');
     setPickLvl('');
+    setScanLpnInput('');
     setScanSlotInput('');
   }, [activePutAwayPallet?.id]);
+
+  useEffect(() => {
+    if (!putAwayReturnNotice) return;
+    setSelectedPutAwayId(null);
+    setPickRow('');
+    setPickCol('');
+    setPickLvl('');
+    setScanLpnInput('');
+    setScanSlotInput('');
+    setPutAwayFeedback({ text: putAwayReturnNotice.text, ok: true });
+    onClearPutAwayReturnNotice?.();
+  }, [putAwayReturnNotice, onClearPutAwayReturnNotice]);
 
   const chosenPutAwayTarget = useMemo(() => {
     if (
@@ -642,6 +674,13 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const occupiedBy = occupiedPutAwaySlots.get(slotIdx) || null;
     return { slotIdx, label, occupiedBy };
   }, [pickRow, pickCol, pickLvl, layout, occupiedPutAwaySlots, zoneId]);
+
+  const isTargetOccupied = Boolean(chosenPutAwayTarget?.occupiedBy);
+  const isCustomPutAwaySlot = Boolean(
+    chosenPutAwayTarget &&
+      recommendedPutAwaySlot &&
+      chosenPutAwayTarget.slotIdx !== recommendedPutAwaySlot.slotIdx
+  );
 
   const handleSelectPutAwaySlotIdx = (slotIdx: number | null) => {
     setPutAwayFeedback(null);
@@ -668,7 +707,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     }
     if (chosenPutAwayTarget.occupiedBy) {
       setPutAwayFeedback({
-        text: `Ô kệ ${chosenPutAwayTarget.label} đang chứa pallet ${chosenPutAwayTarget.occupiedBy.code}. Vui lòng chọn ô kệ trống khác!`,
+        text: `Ô kệ ${chosenPutAwayTarget.label} hiện đã có hàng (${chosenPutAwayTarget.occupiedBy.code}). Vui lòng chọn ô kệ trống!`,
         ok: false,
       });
       return;
@@ -692,7 +731,9 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     }
 
     setPutAwayFeedback({
-      text: `Xác nhận 2 lớp thành công! Xe nâng 3D đang đưa ${expectedLpn} lên kệ ${expectedSlot}.`,
+      text: isCustomPutAwaySlot
+        ? `Xác nhận 2 lớp thành công (Khác gợi ý)! Đã khóa ${expectedLpn} tại ${expectedSlot}.`
+        : `Xác nhận 2 lớp thành công! Xe nâng 3D đang đưa ${expectedLpn} lên kệ ${expectedSlot}.`,
       ok: true,
     });
     setScanLpnInput('');
@@ -703,7 +744,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     onConfirmPutAway3D(
       activePutAwayPallet.id,
       chosenPutAwayTarget.slotIdx,
-      'Lái xe nâng (PDA)'
+      'Lái xe nâng (PDA)',
+      isCustomPutAwaySlot
     );
   };
 
@@ -1590,7 +1632,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <select
                           value={
-                            chosenPutAwayTarget && !chosenPutAwayTarget.occupiedBy
+                            chosenPutAwayTarget && !isTargetOccupied
                               ? String(chosenPutAwayTarget.slotIdx)
                               : ''
                           }
@@ -1619,12 +1661,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                         )}
                       </div>
 
-                      {recommendedPutAwaySlot?.warning && (
-                        <div className="text-[11px] font-medium text-[#b45309] bg-[#fffbeb] border border-[#fde68a] px-3 py-1.5">
-                          Cảnh báo: {recommendedPutAwaySlot.warning}
-                        </div>
-                      )}
-
                       <div className="grid grid-cols-3 gap-2">
                         <div>
                           <label className="block text-[10px] text-[#64748b] mb-1">Dãy kệ</label>
@@ -1632,12 +1668,31 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                             value={pickRow === '' ? '' : String(pickRow)}
                             onChange={(e) => {
                               setPutAwayFeedback(null);
-                              setPickRow(e.target.value === '' ? '' : Number(e.target.value));
+                              const nextRow = e.target.value === '' ? '' : Number(e.target.value);
+                              setPickRow(nextRow);
+                              const validCol =
+                                pickCol !== '' &&
+                                availablePutAwaySlots.some(
+                                  (s) => (nextRow === '' || s.row === nextRow) && s.col === pickCol
+                                );
+                              const effCol = validCol ? pickCol : '';
+                              if (!validCol) setPickCol('');
+                              if (
+                                pickLvl !== '' &&
+                                !availablePutAwaySlots.some(
+                                  (s) =>
+                                    (nextRow === '' || s.row === nextRow) &&
+                                    (effCol === '' || s.col === effCol) &&
+                                    s.lvl === pickLvl
+                                )
+                              ) {
+                                setPickLvl('');
+                              }
                             }}
                             className="w-full bg-white border border-[#cbd5e1] px-2 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                           >
                             <option value="">-- Dãy --</option>
-                            {Array.from({ length: layout.numRows }, (_, r) => (
+                            {availableRows.map((r) => (
                               <option key={r} value={String(r)}>
                                 Dãy {String(r + 1).padStart(2, '0')}
                               </option>
@@ -1651,12 +1706,24 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                             value={pickCol === '' ? '' : String(pickCol)}
                             onChange={(e) => {
                               setPutAwayFeedback(null);
-                              setPickCol(e.target.value === '' ? '' : Number(e.target.value));
+                              const nextCol = e.target.value === '' ? '' : Number(e.target.value);
+                              setPickCol(nextCol);
+                              if (
+                                pickLvl !== '' &&
+                                !availablePutAwaySlots.some(
+                                  (s) =>
+                                    (pickRow === '' || s.row === pickRow) &&
+                                    (nextCol === '' || s.col === nextCol) &&
+                                    s.lvl === pickLvl
+                                )
+                              ) {
+                                setPickLvl('');
+                              }
                             }}
                             className="w-full bg-white border border-[#cbd5e1] px-2 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                           >
                             <option value="">-- Khoang --</option>
-                            {Array.from({ length: layout.perRow }, (_, c) => (
+                            {availableCols.map((c) => (
                               <option key={c} value={String(c)}>
                                 Khoang {String(c + 1).padStart(2, '0')}
                               </option>
@@ -1675,7 +1742,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                             className="w-full bg-white border border-[#cbd5e1] px-2 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                           >
                             <option value="">-- Tầng --</option>
-                            {Array.from({ length: layout.levels }, (_, l) => (
+                            {availableLvls.map((l) => (
                               <option key={l} value={String(l)}>
                                 Tầng {String(l + 1).padStart(2, '0')}
                               </option>
@@ -1689,16 +1756,23 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-[#e2e8f0]">
                     {chosenPutAwayTarget ? (
                       <>
-                        <span
-                          className={`font-mono-tabular text-2xl font-bold ${
-                            chosenPutAwayTarget.occupiedBy ? 'text-[#b45309]' : 'text-[#0f766e]'
-                          }`}
-                        >
-                          {chosenPutAwayTarget.label}
-                        </span>
-                        {chosenPutAwayTarget.occupiedBy ? (
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`font-mono-tabular text-2xl font-bold ${
+                              isTargetOccupied ? 'text-[#b45309]' : 'text-[#0f766e]'
+                            }`}
+                          >
+                            {chosenPutAwayTarget.label}
+                          </span>
+                          {isCustomPutAwaySlot && (
+                            <span className="text-[10px] font-semibold px-2 py-0.5 border border-[#f59e0b] bg-[#fffbeb] text-[#b45309] rounded">
+                              Khác gợi ý
+                            </span>
+                          )}
+                        </div>
+                        {isTargetOccupied && chosenPutAwayTarget.occupiedBy ? (
                           <span className="text-[11px] font-medium text-[#b45309]">
-                            Ô này đang chứa {chosenPutAwayTarget.occupiedBy.code} ({chosenPutAwayTarget.occupiedBy.name}) — chọn ô trống khác
+                            Ô kệ {chosenPutAwayTarget.label} hiện đã có hàng ({chosenPutAwayTarget.occupiedBy.code}) — chọn ô trống khác
                           </span>
                         ) : (
                           <span className="text-[11px] font-medium text-[#15803d]">
@@ -1781,20 +1855,22 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   <Truck className="w-4 h-4" />
                   Xác nhận 2 lớp &amp; Điều xe nâng 3D lên kệ
                 </button>
-
-                {putAwayFeedback && (
-                  <div
-                    className={`text-xs ${
-                      putAwayFeedback.ok ? 'text-[#15803d]' : 'text-[#b45309]'
-                    }`}
-                  >
-                    {putAwayFeedback.text}
-                  </div>
-                )}
               </div>
             ) : (
               <div className="py-8 text-center text-xs text-[#64748b]">
                 Chọn một pallet ở danh sách bên trái hoặc hoàn thành Bước 4 để thực hiện Put-away.
+              </div>
+            )}
+
+            {putAwayFeedback && (
+              <div
+                className={`text-xs px-3 py-2 rounded-lg border font-medium ${
+                  putAwayFeedback.ok
+                    ? 'bg-[#ecfdf5] border-[#a7f3d0] text-[#065f46]'
+                    : 'bg-[#fffbeb] border-[#fde68a] text-[#b45309]'
+                }`}
+              >
+                {putAwayFeedback.text}
               </div>
             )}
           </div>

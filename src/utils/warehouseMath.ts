@@ -15,6 +15,13 @@ import {
   WarehouseZoneMeta,
 } from '../types/warehouse';
 
+/**
+ * Master toggle for automatic zone layout synchronization.
+ * When true, App automatically syncs rack positions via computeZoneTargetLayout on load,
+ * inbound, quick inbound, put-away confirm, outbound, and rack clear events.
+ */
+export const AUTO_SYNC_ZONE_LAYOUT = true;
+
 export const WAREHOUSE_ZONES: Record<WarehouseZoneId, WarehouseZoneMeta> = {
   normal: {
     id: 'normal',
@@ -596,7 +603,7 @@ export function getDockWorldPos(p: WarehouseParams, layout: WarehouseLayout): TH
 }
 
 export const LIFO_WEIGHT_WARNING =
-  'Nên sắp xếp lại kệ để đúng nguyên tắc nặng dưới nhẹ trên.';
+  'Hệ thống đã tự động đồng bộ lại kệ theo nguyên tắc nặng dưới nhẹ trên.';
 
 export function getPalletWeight(p: PalletRecord): number {
   return Math.max(0, (p.qty || 0) * (p.unitWeight || 0));
@@ -968,10 +975,9 @@ function findAdjacentSlotInGroupRows(
 }
 
 /**
- * Put-away suggestion returning both the chosen slot index and an optional warning
- * (e.g. when LIFO heavy-below / light-above stacking cannot be satisfied without re-slotting).
+ * Internal single-pallet slot selector used by computeZoneTargetLayout.
  */
-export function suggestPutAwaySlotWithWarning(
+function pickSingleSlotInternal(
   layout: WarehouseLayout,
   usedSlots: Set<number>,
   storageType: StorageType = 'normal',
@@ -1245,10 +1251,282 @@ export function suggestPutAwaySlotWithWarning(
 }
 
 /**
- * Step 5 Put-away Algorithm (FIFO / LIFO / FEFO, enforcing single-lot-per-slot).
- * - FIFO (Khu A): gom nhóm cùng giá trị theo khoang 01 -> cuối trên cùng dãy, tầng theo dải ABC.
- * - LIFO (Khu B): nặng dưới nhẹ trên (bắt buộc), ưu tiên cùng dãy với nhóm giá trị.
- * - FEFO (Khu C): khoang theo hạn sử dụng (gần cửa -> sâu), ưu tiên cùng dãy với nhóm giá trị, tầng theo dải ABC.
+ * Single source of truth for rack slot placement in a zone.
+ * - Recomputes ABC dynamically across ALL in-stock pallets (including pallets pending put-away).
+ * - Computes target/reserved slots for ALL in-stock pallets so pending put-away pallets reserve
+ *   their slots cleanly and on-rack pallets never collide with them after sync.
+ * - Respects optional lockedSlots map (pinned user-chosen slots); unlocked pallets flow around them.
+ * - FIFO (Khu A): groups by value group (oldest group first), assigns each group contiguously along
+ *   consecutive columns inside a dedicated row in its ABC tier band.
+ * - LIFO (Khu B): heaviest first (mandatory heavy below / light above), value group breaks ties.
+ * - FEFO (Khu C): earliest expiry first (near-to-far columns), value group keeps same-expiry adjacent.
+ */
+export function computeZoneTargetLayout(
+  pallets: PalletRecord[],
+  layout: WarehouseLayout,
+  zoneId: WarehouseZoneId,
+  lockedSlots?: ReadonlyMap<string, number>
+): Map<string, number> {
+  const targetMap = new Map<string, number>();
+  if (layout.total <= 0) return targetMap;
+
+  const zoneRule = WAREHOUSE_ZONES[zoneId].rule;
+  const abcResult = computeAbcClassification(pallets);
+  const inStock = pallets.filter((p) => !p.dateOut);
+
+  const used = new Set<number>();
+  const runningPallets: PalletRecord[] = [];
+  const unlocked: PalletRecord[] = [];
+
+  for (const p of inStock) {
+    const lockedIdx = p.putAwayVerified !== false ? lockedSlots?.get(p.id) : undefined;
+    if (
+      typeof lockedIdx === 'number' &&
+      Number.isInteger(lockedIdx) &&
+      lockedIdx >= 0 &&
+      lockedIdx < layout.total &&
+      !used.has(lockedIdx)
+    ) {
+      used.add(lockedIdx);
+      targetMap.set(p.id, lockedIdx);
+      runningPallets.push({ ...p, slotIndex: lockedIdx });
+    } else {
+      unlocked.push(p);
+    }
+  }
+
+  if (zoneRule === 'FIFO') {
+    const groupMap = new Map<string, PalletRecord[]>();
+    for (const p of unlocked) {
+      const k = getValueGroupKey(p);
+      let list = groupMap.get(k);
+      if (!list) {
+        list = [];
+        groupMap.set(k, list);
+      }
+      list.push(p);
+    }
+    const orderedGroups = Array.from(groupMap.entries())
+      .map(([key, items]) => ({
+        key,
+        items: [...items].sort((a, b) => comparePalletsByRule(a, b, 'FIFO')),
+      }))
+      .sort((a, b) => comparePalletsByRule(a.items[0], b.items[0], 'FIFO'));
+
+    for (const grp of orderedGroups) {
+      const lead = grp.items[0];
+      const effAbc: AbcClass = abcResult.classMap.get(lead.id) || 'B';
+      const effStorage: StorageType = lead.storageType || 'normal';
+      const orderedLevels = getOrderedLevelsForAbc(layout.levels, effAbc, effStorage);
+      const primaryBandCount = getPrimaryBandLevelCount(layout.levels, effAbc, effStorage);
+
+      let remaining = [...grp.items];
+      // If a locked pallet from this same value group is already on rack, place remaining siblings adjacent first
+      const existingGroupStats = collectGroupStatsOnRack(
+        grp.key,
+        layout,
+        used,
+        runningPallets,
+        targetMap
+      );
+      if (existingGroupStats.length > 0) {
+        while (remaining.length > 0) {
+          const p = remaining.shift()!;
+          const slot = pickSingleSlotInternal(
+            layout,
+            used,
+            p.storageType || 'normal',
+            'FIFO',
+            abcResult.classMap.get(p.id) || effAbc,
+            p.expiry,
+            runningPallets,
+            targetMap,
+            getPalletWeight(p),
+            grp.key
+          ).slotIndex;
+          if (slot !== null) {
+            used.add(slot);
+            targetMap.set(p.id, slot);
+            runningPallets.push({ ...p, slotIndex: slot });
+          }
+        }
+        continue;
+      }
+
+      while (remaining.length > 0) {
+        const chunkLen = Math.min(remaining.length, layout.perRow);
+        const run = findBestRowRunForNewGroup(
+          chunkLen,
+          layout,
+          used,
+          orderedLevels,
+          primaryBandCount
+        );
+        if (run && run.length > 0) {
+          const take = Math.min(run.length, remaining.length);
+          for (let i = 0; i < take; i++) {
+            const p = remaining[i];
+            const slot = run[i];
+            used.add(slot);
+            targetMap.set(p.id, slot);
+            runningPallets.push({ ...p, slotIndex: slot });
+          }
+          remaining = remaining.slice(take);
+        } else {
+          const p = remaining.shift()!;
+          const slot = pickSingleSlotInternal(
+            layout,
+            used,
+            p.storageType || 'normal',
+            'FIFO',
+            abcResult.classMap.get(p.id) || effAbc,
+            p.expiry,
+            runningPallets,
+            targetMap,
+            getPalletWeight(p),
+            grp.key
+          ).slotIndex;
+          if (slot !== null) {
+            used.add(slot);
+            targetMap.set(p.id, slot);
+            runningPallets.push({ ...p, slotIndex: slot });
+          }
+        }
+      }
+    }
+  } else if (zoneRule === 'LIFO') {
+    const sorted = [...unlocked].sort((a, b) => {
+      const wDiff = getPalletWeight(b) - getPalletWeight(a);
+      if (Math.abs(wDiff) > 1e-6) return wDiff;
+      const gDiff = getValueGroupKey(a).localeCompare(getValueGroupKey(b));
+      if (gDiff !== 0) return gDiff;
+      return comparePalletsByRule(a, b, 'FIFO');
+    });
+    for (const p of sorted) {
+      const slot = pickSingleSlotInternal(
+        layout,
+        used,
+        'normal',
+        'LIFO',
+        abcResult.classMap.get(p.id) || 'B',
+        p.expiry,
+        runningPallets,
+        targetMap,
+        getPalletWeight(p),
+        getValueGroupKey(p)
+      ).slotIndex;
+      if (slot !== null) {
+        used.add(slot);
+        targetMap.set(p.id, slot);
+        runningPallets.push({ ...p, slotIndex: slot });
+      }
+    }
+  } else {
+    // FEFO (Khu C): expiry ascending (mandatory), then value group, then arrival order
+    const sorted = [...unlocked].sort((a, b) => {
+      const expA = a.expiry || '9999-12-31';
+      const expB = b.expiry || '9999-12-31';
+      if (expA !== expB) return expA.localeCompare(expB);
+      const gDiff = getValueGroupKey(a).localeCompare(getValueGroupKey(b));
+      if (gDiff !== 0) return gDiff;
+      return comparePalletsByRule(a, b, 'FIFO');
+    });
+    for (const p of sorted) {
+      const effAbc: AbcClass = abcResult.classMap.get(p.id) || 'B';
+      const effStorage: StorageType = p.storageType || (zoneId === 'cold' ? 'cold' : 'normal');
+      const slot = pickSingleSlotInternal(
+        layout,
+        used,
+        effStorage,
+        'FEFO',
+        effAbc,
+        p.expiry,
+        runningPallets,
+        targetMap,
+        getPalletWeight(p),
+        getValueGroupKey(p)
+      ).slotIndex;
+      if (slot !== null) {
+        used.add(slot);
+        targetMap.set(p.id, slot);
+        runningPallets.push({ ...p, slotIndex: slot });
+      }
+    }
+  }
+
+  return targetMap;
+}
+
+/**
+ * Compatibility wrapper around computeZoneTargetLayout for suggesting a single pallet's slot.
+ */
+export function suggestPutAwaySlotWithWarning(
+  layout: WarehouseLayout,
+  usedSlots: Set<number>,
+  storageType: StorageType = 'normal',
+  zoneRule: WarehouseRule = 'FIFO',
+  _abcClass: AbcClass = 'B',
+  expiryDate?: string,
+  existingPallets?: PalletRecord[],
+  _slotAssignments?: Map<string, number>,
+  palletWeight?: number,
+  valueGroupKey?: string
+): PutAwaySuggestion {
+  if (layout.total <= 0) return { slotIndex: null, warning: null };
+  const zoneId: WarehouseZoneId =
+    zoneRule === 'LIFO' ? 'material' : zoneRule === 'FEFO' ? 'cold' : 'normal';
+  const [rawSkuOrName, rawPrice] = (valueGroupKey || '').split('|');
+  const probeId = '__putaway_probe__';
+  const existing = (existingPallets || []).filter((p) => !p.dateOut);
+  const maxCreated = existing.reduce(
+    (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
+    0
+  );
+  const probe: PalletRecord = {
+    id: probeId,
+    code: probeId,
+    name: rawSkuOrName || 'PROBE',
+    skuCode: rawSkuOrName || undefined,
+    dateIn: todayISO(),
+    dateOut: '',
+    qty: 1,
+    unit: 'thùng',
+    price: Number(rawPrice) || 0,
+    unitWeight: typeof palletWeight === 'number' && Number.isFinite(palletWeight) ? palletWeight : 0,
+    expiry: expiryDate || '',
+    note: '',
+    receiverName: '',
+    delivererName: '',
+    truckPlate: '',
+    company: '',
+    storageType,
+    putAwayVerified: true,
+    createdAtMs: Math.max(Date.now(), maxCreated + 1),
+  };
+
+  // Honor any synthetic blockers present in usedSlots that don't correspond to existing pallets
+  const locked = new Map<string, number>();
+  const blockers: PalletRecord[] = [];
+  if (existing.length === 0 && usedSlots.size > 0) {
+    let idx = 0;
+    usedSlots.forEach((sIdx) => {
+      const bId = `__blocker_${idx++}`;
+      blockers.push({ ...probe, id: bId, code: bId, name: bId, skuCode: undefined });
+      locked.set(bId, sIdx);
+    });
+  }
+
+  const targetMap = computeZoneTargetLayout(
+    [...existing, ...blockers, probe],
+    layout,
+    zoneId,
+    locked.size > 0 ? locked : undefined
+  );
+  return { slotIndex: targetMap.get(probeId) ?? null, warning: null };
+}
+
+/**
+ * Step 5 Put-away Algorithm wrapper delegating to computeZoneTargetLayout.
  */
 export function suggestPutAwaySlot(
   layout: WarehouseLayout,
@@ -1277,157 +1555,113 @@ export function suggestPutAwaySlot(
 }
 
 /**
- * Full 3D Auto-Slotting Engine:
- * - FIFO (Khu A): groups by value group (oldest group first), assigns each group contiguously along
- *   consecutive columns within a dedicated row (spilling to adjacent row when > perRow) in its ABC tier band.
- * - LIFO (Khu B): heaviest first (mandatory heavy-below / light-above), value group breaks ties and prefers same row.
- * - FEFO (Khu C): earliest expiry first (mandatory near-to-far columns), value group keeps same-expiry items adjacent in same row.
+ * Suggests a guaranteed-empty slot for a specific pending put-away pallet using the unified
+ * computeZoneTargetLayout rules. If the pallet's reserved target slot is currently occupied
+ * (e.g. by a locked or unsynced pallet), picks the next best empty slot in zone priority order.
+ */
+export function suggestEmptyPutAwaySlotForPallet(
+  pallets: PalletRecord[],
+  palletId: string,
+  layout: WarehouseLayout,
+  zoneId: WarehouseZoneId,
+  occupiedSlots?: ReadonlySet<number>
+): number | null {
+  if (layout.total <= 0) return null;
+  const targetPallet = pallets.find((p) => p.id === palletId && !p.dateOut);
+  if (!targetPallet) return null;
+
+  const occupied = occupiedSlots
+    ? new Set<number>(occupiedSlots)
+    : (() => {
+        const assigns = resolveSlotAssignments(pallets, layout.total);
+        const set = new Set<number>();
+        assigns.forEach((sIdx, pid) => {
+          if (pid !== palletId) set.add(sIdx);
+        });
+        return set;
+      })();
+
+  const locked = new Map<string, number>();
+  for (const p of pallets) {
+    if (p.id === palletId || p.dateOut || p.putAwayVerified === false) continue;
+    if (
+      p.slotLocked &&
+      typeof p.slotIndex === 'number' &&
+      Number.isInteger(p.slotIndex) &&
+      p.slotIndex >= 0 &&
+      p.slotIndex < layout.total
+    ) {
+      locked.set(p.id, p.slotIndex);
+    }
+  }
+
+  const targetMap = computeZoneTargetLayout(
+    pallets,
+    layout,
+    zoneId,
+    locked.size > 0 ? locked : undefined
+  );
+  const reserved = targetMap.get(palletId);
+  if (typeof reserved === 'number' && !occupied.has(reserved)) {
+    return reserved;
+  }
+
+  const abcResult = computeAbcClassification(pallets);
+  const effAbc: AbcClass = abcResult.classMap.get(palletId) || 'B';
+  const zoneRule = WAREHOUSE_ZONES[zoneId].rule;
+  const effStorage: StorageType =
+    zoneRule === 'LIFO'
+      ? 'normal'
+      : targetPallet.storageType || (zoneId === 'cold' ? 'cold' : 'normal');
+
+  const onRack = pallets.filter(
+    (p) => !p.dateOut && p.id !== palletId && p.putAwayVerified !== false
+  );
+  const onRackAssigns = resolveSlotAssignments(onRack, layout.total);
+  const picked = pickSingleSlotInternal(
+    layout,
+    occupied,
+    effStorage,
+    zoneRule,
+    effAbc,
+    targetPallet.expiry,
+    onRack,
+    onRackAssigns,
+    getPalletWeight(targetPallet),
+    getValueGroupKey(targetPallet)
+  ).slotIndex;
+
+  if (typeof picked === 'number' && !occupied.has(picked)) {
+    return picked;
+  }
+
+  const candidates = buildOrderedSlotCandidates(layout, effStorage, zoneRule, effAbc);
+  for (const idx of candidates) {
+    if (!occupied.has(idx)) return idx;
+  }
+  return null;
+}
+
+/**
+ * Full 3D Auto-Slotting Engine delegating directly to computeZoneTargetLayout.
  */
 export function arrangeWarehouseSlots(
   pallets: PalletRecord[],
   layout: WarehouseLayout,
-  zoneId: WarehouseZoneId
+  zoneId: WarehouseZoneId,
+  lockedSlots?: ReadonlyMap<string, number>
 ): PalletRecord[] {
   if (layout.total <= 0) return pallets;
-  const zoneRule = WAREHOUSE_ZONES[zoneId].rule;
   const abcResult = computeAbcClassification(pallets);
-  const inStock = pallets.filter((p) => !p.dateOut);
-
-  const used = new Set<number>();
-  const newSlotById = new Map<string, number>();
-  const runningPallets: PalletRecord[] = [];
-
-  if (zoneRule === 'FIFO') {
-    const groupMap = new Map<string, PalletRecord[]>();
-    for (const p of inStock) {
-      const k = getValueGroupKey(p);
-      let list = groupMap.get(k);
-      if (!list) {
-        list = [];
-        groupMap.set(k, list);
-      }
-      list.push(p);
-    }
-    const orderedGroups = Array.from(groupMap.entries())
-      .map(([key, items]) => ({
-        key,
-        items: [...items].sort((a, b) => comparePalletsByRule(a, b, 'FIFO')),
-      }))
-      .sort((a, b) => comparePalletsByRule(a.items[0], b.items[0], 'FIFO'));
-
-    for (const grp of orderedGroups) {
-      const lead = grp.items[0];
-      const effAbc: AbcClass = abcResult.classMap.get(lead.id) || 'B';
-      const effStorage: StorageType = lead.storageType || 'normal';
-      const orderedLevels = getOrderedLevelsForAbc(layout.levels, effAbc, effStorage);
-      const primaryBandCount = getPrimaryBandLevelCount(layout.levels, effAbc, effStorage);
-
-      let remaining = [...grp.items];
-      while (remaining.length > 0) {
-        const chunkLen = Math.min(remaining.length, layout.perRow);
-        const run = findBestRowRunForNewGroup(
-          chunkLen,
-          layout,
-          used,
-          orderedLevels,
-          primaryBandCount
-        );
-        if (run && run.length > 0) {
-          const take = Math.min(run.length, remaining.length);
-          for (let i = 0; i < take; i++) {
-            const p = remaining[i];
-            const slot = run[i];
-            used.add(slot);
-            newSlotById.set(p.id, slot);
-            runningPallets.push({ ...p, slotIndex: slot });
-          }
-          remaining = remaining.slice(take);
-        } else {
-          const p = remaining.shift()!;
-          const slot = suggestPutAwaySlot(
-            layout,
-            used,
-            p.storageType || 'normal',
-            'FIFO',
-            abcResult.classMap.get(p.id) || effAbc,
-            p.expiry,
-            runningPallets,
-            newSlotById,
-            getPalletWeight(p),
-            grp.key
-          );
-          if (slot !== null) {
-            used.add(slot);
-            newSlotById.set(p.id, slot);
-            runningPallets.push({ ...p, slotIndex: slot });
-          }
-        }
-      }
-    }
-  } else if (zoneRule === 'LIFO') {
-    const sorted = [...inStock].sort((a, b) => {
-      const wDiff = getPalletWeight(b) - getPalletWeight(a);
-      if (Math.abs(wDiff) > 1e-6) return wDiff;
-      const gDiff = getValueGroupKey(a).localeCompare(getValueGroupKey(b));
-      if (gDiff !== 0) return gDiff;
-      return comparePalletsByRule(a, b, 'FIFO');
-    });
-    for (const p of sorted) {
-      const slot = suggestPutAwaySlot(
-        layout,
-        used,
-        'normal',
-        'LIFO',
-        abcResult.classMap.get(p.id) || 'B',
-        p.expiry,
-        runningPallets,
-        newSlotById,
-        getPalletWeight(p),
-        getValueGroupKey(p)
-      );
-      if (slot !== null) {
-        used.add(slot);
-        newSlotById.set(p.id, slot);
-        runningPallets.push({ ...p, slotIndex: slot });
-      }
-    }
-  } else {
-    // FEFO (Khu C): expiry ascending (mandatory), then value group, then arrival order
-    const sorted = [...inStock].sort((a, b) => {
-      const expA = a.expiry || '9999-12-31';
-      const expB = b.expiry || '9999-12-31';
-      if (expA !== expB) return expA.localeCompare(expB);
-      const gDiff = getValueGroupKey(a).localeCompare(getValueGroupKey(b));
-      if (gDiff !== 0) return gDiff;
-      return comparePalletsByRule(a, b, 'FIFO');
-    });
-    for (const p of sorted) {
-      const effAbc: AbcClass = abcResult.classMap.get(p.id) || 'B';
-      const effStorage: StorageType = p.storageType || (zoneId === 'cold' ? 'cold' : 'normal');
-      const slot = suggestPutAwaySlot(
-        layout,
-        used,
-        effStorage,
-        'FEFO',
-        effAbc,
-        p.expiry,
-        runningPallets,
-        newSlotById,
-        getPalletWeight(p),
-        getValueGroupKey(p)
-      );
-      if (slot !== null) {
-        used.add(slot);
-        newSlotById.set(p.id, slot);
-        runningPallets.push({ ...p, slotIndex: slot });
-      }
-    }
-  }
+  const targetMap = computeZoneTargetLayout(pallets, layout, zoneId, lockedSlots);
 
   return pallets.map((p) => {
     if (p.dateOut) return p;
-    const assignedSlot = newSlotById.get(p.id);
     const assignedAbc = abcResult.classMap.get(p.id);
+    if (p.putAwayVerified === false) {
+      return { ...p, abcClass: assignedAbc };
+    }
+    const assignedSlot = targetMap.get(p.id);
     return {
       ...p,
       abcClass: assignedAbc,
@@ -1437,13 +1671,8 @@ export function arrangeWarehouseSlots(
 }
 
 /**
- * Batch put-away assignment that:
- * 1. Computes ABC classification ONCE across existing in-stock pallets + the entire incoming batch.
- * 2. Never moves existing pallets.
- * 3. Clusters pallets with the same value group (`getValueGroupKey`) contiguously along consecutive
- *    columns inside the same row (FIFO/FEFO), preferring an existing group's row first, otherwise
- *    selecting the first dedicated row with enough contiguous columns near the dock.
- * 4. Strictly preserves LIFO weight rules and FEFO expiry-column rules.
+ * Batch put-away assignment powered solely by computeZoneTargetLayout.
+ * Computes ABC once across existing + incoming pallets and assigns slots only to on-rack incoming pallets.
  */
 export function assignBatchPutAwaySlots(
   existingPallets: PalletRecord[],
@@ -1452,8 +1681,6 @@ export function assignBatchPutAwaySlots(
   zoneId: WarehouseZoneId,
   existingSlotMap?: Map<string, number>
 ): { pallets: PalletRecord[]; warning: string | null } {
-  const zoneMeta = WAREHOUSE_ZONES[zoneId];
-  const zoneRule = zoneMeta.rule;
   const maxCreatedAtMs = existingPallets.reduce(
     (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
     0
@@ -1467,173 +1694,50 @@ export function assignBatchPutAwaySlots(
         : Math.max(Date.now(), maxCreatedAtMs + 1) + idx,
   }));
 
-  // Compute ABC once over existing + entire incoming batch
-  const batchAbc = computeAbcClassification([...existingPallets, ...prepared]);
+  const combined = [...existingPallets, ...prepared];
+  const batchAbc = computeAbcClassification(combined);
 
-  const used = new Set<number>();
-  const runningSlotMap = new Map<string, number>();
-  if (existingSlotMap) {
-    existingSlotMap.forEach((sIdx, pid) => {
-      used.add(sIdx);
-      runningSlotMap.set(pid, sIdx);
-    });
-  } else {
-    existingPallets.forEach((p) => {
-      if (p.dateOut) return;
-      if (typeof p.slotIndex === 'number' && p.slotIndex >= 0 && p.slotIndex < layout.total) {
-        used.add(p.slotIndex);
-        runningSlotMap.set(p.id, p.slotIndex);
-      }
-    });
+  // Preserve any explicitly locked existing slots and explicit incoming slots
+  const locked = new Map<string, number>();
+  for (const p of existingPallets) {
+    if (p.dateOut || p.putAwayVerified === false || !p.slotLocked) continue;
+    const sIdx = existingSlotMap ? existingSlotMap.get(p.id) : p.slotIndex;
+    if (typeof sIdx === 'number' && sIdx >= 0 && sIdx < layout.total) {
+      locked.set(p.id, sIdx);
+    }
   }
-
-  const runningPallets: PalletRecord[] = [...existingPallets];
-  const slotByIncomingId = new Map<string, number>();
-  let warning: string | null = null;
-
-  // Group in-stock incoming pallets needing a slot by value group while preserving order
-  const groupOrder: string[] = [];
-  const groups = new Map<string, PalletRecord[]>();
   for (const np of prepared) {
-    if (palletStatus(np).out) continue;
-    const hasValidExplicitSlot =
-      typeof np.slotIndex === 'number' &&
-      np.slotIndex >= 0 &&
-      np.slotIndex < layout.total &&
-      !used.has(np.slotIndex);
-    if (hasValidExplicitSlot) {
-      used.add(np.slotIndex!);
-      runningSlotMap.set(np.id, np.slotIndex!);
-      slotByIncomingId.set(np.id, np.slotIndex!);
-      runningPallets.push(np);
-      continue;
-    }
-    const key = getValueGroupKey(np);
-    let g = groups.get(key);
-    if (!g) {
-      g = [];
-      groups.set(key, g);
-      groupOrder.push(key);
-    }
-    g.push(np);
-  }
-
-  for (const key of groupOrder) {
-    const grp = groups.get(key)!;
-    const lead = grp[0];
-    const effAbc: AbcClass = batchAbc.classMap.get(lead.id) || 'B';
-    const effStorage: StorageType = lead.storageType || zoneMeta.defaultStorageType;
-    const orderedLevels = getOrderedLevelsForAbc(layout.levels, effAbc, effStorage);
-    const primaryBandCount = getPrimaryBandLevelCount(layout.levels, effAbc, effStorage);
-
-    const existingStats = collectGroupStatsOnRack(
-      key,
-      layout,
-      used,
-      runningPallets,
-      runningSlotMap
-    );
-
-    if (zoneRule === 'FIFO' && existingStats.length === 0) {
-      // New group in FIFO: assign contiguously along columns in a dedicated clean row
-      let remaining = [...grp];
-      while (remaining.length > 0) {
-        const chunkLen = Math.min(remaining.length, layout.perRow);
-        const run = findBestRowRunForNewGroup(
-          chunkLen,
-          layout,
-          used,
-          orderedLevels,
-          primaryBandCount
-        );
-        if (run && run.length > 0) {
-          const take = Math.min(run.length, remaining.length);
-          for (let i = 0; i < take; i++) {
-            const np = remaining[i];
-            const targetSlot = run[i];
-            used.add(targetSlot);
-            runningSlotMap.set(np.id, targetSlot);
-            slotByIncomingId.set(np.id, targetSlot);
-            runningPallets.push({ ...np, slotIndex: targetSlot });
-          }
-          remaining = remaining.slice(take);
-        } else {
-          const np = remaining.shift()!;
-          const npAbc: AbcClass = batchAbc.classMap.get(np.id) || effAbc;
-          const res = suggestPutAwaySlotWithWarning(
-            layout,
-            used,
-            np.storageType || zoneMeta.defaultStorageType,
-            'FIFO',
-            npAbc,
-            np.expiry,
-            runningPallets,
-            runningSlotMap,
-            getPalletWeight(np),
-            key
-          );
-          let targetSlot = res.slotIndex;
-          if (targetSlot === null && layout.total > 0) {
-            let cursor = 0;
-            while (used.has(cursor) && cursor < layout.total) cursor++;
-            targetSlot = cursor < layout.total ? cursor : null;
-          }
-          if (targetSlot !== null) {
-            used.add(targetSlot);
-            runningSlotMap.set(np.id, targetSlot);
-            slotByIncomingId.set(np.id, targetSlot);
-            runningPallets.push({ ...np, slotIndex: targetSlot });
-          }
-        }
-      }
-      continue;
-    }
-
-    // Existing group in FIFO, or any group in LIFO / FEFO: place one-by-one using rule + group preference
-    for (const np of grp) {
-      const npAbc: AbcClass = batchAbc.classMap.get(np.id) || effAbc;
-      const npStorage: StorageType = np.storageType || zoneMeta.defaultStorageType;
-      const res = suggestPutAwaySlotWithWarning(
-        layout,
-        used,
-        npStorage,
-        zoneRule,
-        npAbc,
-        np.expiry,
-        runningPallets,
-        runningSlotMap,
-        getPalletWeight(np),
-        key
-      );
-      let targetSlot = res.slotIndex;
-      if (res.warning) warning = res.warning;
-
-      if (targetSlot === null && layout.total > 0) {
-        let cursor = 0;
-        while (used.has(cursor) && cursor < layout.total) cursor++;
-        targetSlot = cursor < layout.total ? cursor : null;
-      }
-
-      if (targetSlot !== null) {
-        used.add(targetSlot);
-        runningSlotMap.set(np.id, targetSlot);
-        slotByIncomingId.set(np.id, targetSlot);
-        runningPallets.push({ ...np, slotIndex: targetSlot });
-      }
+    if (palletStatus(np).out || np.putAwayVerified === false) continue;
+    if (typeof np.slotIndex === 'number' && np.slotIndex >= 0 && np.slotIndex < layout.total) {
+      locked.set(np.id, np.slotIndex);
     }
   }
+
+  const targetMap = computeZoneTargetLayout(
+    combined,
+    layout,
+    zoneId,
+    locked.size > 0 ? locked : undefined
+  );
 
   const assigned = prepared.map((np) => {
     if (palletStatus(np).out) return np;
-    const assignedSlot = slotByIncomingId.get(np.id);
+    const assignedAbc = batchAbc.classMap.get(np.id);
+    if (np.putAwayVerified === false) {
+      return {
+        ...np,
+        abcClass: assignedAbc,
+      };
+    }
+    const assignedSlot = targetMap.get(np.id);
     return {
       ...np,
-      abcClass: batchAbc.classMap.get(np.id),
+      abcClass: assignedAbc,
       slotIndex: typeof assignedSlot === 'number' ? assignedSlot : np.slotIndex,
     };
   });
 
-  return { pallets: assigned, warning };
+  return { pallets: assigned, warning: null };
 }
 
 /**
@@ -1670,7 +1774,7 @@ export function resolveSlotAssignments(
   if (capacity <= 0) return map;
 
   const used = new Set<number>();
-  const inStock = pallets.filter((p) => !p.dateOut);
+  const inStock = pallets.filter((p) => !p.dateOut && p.putAwayVerified !== false);
 
   for (const p of inStock) {
     if (

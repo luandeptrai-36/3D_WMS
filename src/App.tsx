@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AsnRecord,
   CycleCountTask,
@@ -11,19 +11,19 @@ import {
   WarehouseZoneId,
 } from './types/warehouse';
 import {
+  AUTO_SYNC_ZONE_LAYOUT,
   DEFAULT_PARAMS,
   WAREHOUSE_ZONES,
-  arrangeWarehouseSlots,
   assignBatchPutAwaySlots,
   computeAbcClassification,
   computeLayout,
+  computeZoneTargetLayout,
   createInitialAsnsForZone,
   createInitialCycleCountsForZone,
   createInitialPalletsForZone,
   deriveProductGroup,
   fmtDate,
   generateStandardLotCode,
-  getValueGroupKey,
   locLabel,
   nextLotSequenceForDay,
   normalizeLegacyLocLabel,
@@ -32,16 +32,14 @@ import {
   resolveSlotAssignments,
   slotIndexToRCL,
   suggestFefoFifoAllocation,
-  suggestPutAwaySlotWithWarning,
   todayISO,
 } from './utils/warehouseMath';
 import { WarehouseSidebar } from './components/WarehouseSidebar';
 import { Warehouse3DViewport } from './components/Warehouse3DViewport';
 import { PalletManagerTab } from './components/PalletManagerTab';
-import { WmsWorkflowTab } from './components/WmsWorkflowTab';
+import { WmsSubTab, WmsWorkflowTab } from './components/WmsWorkflowTab';
 import { IoSignatureTab } from './components/IoSignatureTab';
 import { ImageLightboxModal, PalletDetailModal } from './components/Modals';
-import { Layers } from 'lucide-react';
 
 type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'io';
 
@@ -152,6 +150,11 @@ function loadAllZones(): Record<WarehouseZoneId, ZoneStore> {
 export default function App() {
   const [zoneId, setZoneId] = useState<WarehouseZoneId>('normal');
   const [activeTab, setActiveTab] = useState<ActiveTab>('warehouse');
+  const [wmsSubTab, setWmsSubTab] = useState<WmsSubTab>('asn');
+  const [putAwayReturnNotice, setPutAwayReturnNotice] = useState<{
+    id: string;
+    text: string;
+  } | null>(null);
   const [zones, setZones] = useState<Record<WarehouseZoneId, ZoneStore>>(loadAllZones);
 
   const [highlightedSlot, setHighlightedSlot] = useState<number | null>(null);
@@ -167,6 +170,29 @@ export default function App() {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [arrangeNotice, setArrangeNotice] = useState<string | null>(null);
   const [arrangeNoticeIsWarning, setArrangeNoticeIsWarning] = useState(false);
+
+  const zonesRef = useRef(zones);
+  zonesRef.current = zones;
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const putAwayReturnTimerRef = useRef<number | null>(null);
+  const didInitSyncRef = useRef(false);
+
+  useEffect(() => {
+    if (activeTab !== 'warehouse' && putAwayReturnTimerRef.current !== null) {
+      window.clearTimeout(putAwayReturnTimerRef.current);
+      putAwayReturnTimerRef.current = null;
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    return () => {
+      if (putAwayReturnTimerRef.current !== null) {
+        window.clearTimeout(putAwayReturnTimerRef.current);
+        putAwayReturnTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -242,6 +268,11 @@ export default function App() {
   );
 
   const handleSwitchZone = (nextZone: WarehouseZoneId) => {
+    if (putAwayReturnTimerRef.current !== null) {
+      window.clearTimeout(putAwayReturnTimerRef.current);
+      putAwayReturnTimerRef.current = null;
+    }
+    setPutAwayReturnNotice(null);
     setZoneId(nextZone);
     setHighlightedSlot(null);
     setHighlightedLabel(null);
@@ -252,6 +283,10 @@ export default function App() {
     setArrangeNotice(null);
   };
 
+  const clearPutAwayReturnNotice = useCallback(() => {
+    setPutAwayReturnNotice(null);
+  }, []);
+
   const layout = useMemo(() => computeLayout(params), [params]);
 
   const slotAssignments = useMemo(
@@ -261,18 +296,157 @@ export default function App() {
 
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
 
-  const handleAutoArrangeAbc = useCallback(() => {
-    setPallets((prev) => arrangeWarehouseSlots(prev, layout, zoneId));
-    setHighlightedSlot(null);
-    setHighlightedLabel(null);
-    setArrangeNoticeIsWarning(false);
-    setArrangeNotice(
-      zoneMeta.rule === 'LIFO'
-        ? `Đã sắp xếp lại toàn bộ vị trí 3D tại ${zoneMeta.label} theo nguyên tắc LIFO (nặng dưới, nhẹ trên).`
-        : `Đã sắp xếp lại toàn bộ vị trí 3D tại ${zoneMeta.label} theo nguyên tắc ${zoneMeta.rule} + tầng ABC.`
-    );
-    window.setTimeout(() => setArrangeNotice(null), 4500);
-  }, [layout, zoneId, zoneMeta.label, zoneMeta.rule, setPallets]);
+  const showSyncNotice = useCallback(
+    (targetZoneId: WarehouseZoneId, movedCount: number, prefix?: string, durationMs = 4500) => {
+      const rule = WAREHOUSE_ZONES[targetZoneId].rule;
+      const syncMsg =
+        movedCount > 0 ? `Đã tự động sắp xếp lại ${movedCount} pallet theo ${rule}.` : '';
+      const msg = [prefix, syncMsg].filter(Boolean).join(' ');
+      if (!msg) return;
+      setArrangeNoticeIsWarning(false);
+      setArrangeNotice(msg);
+      window.setTimeout(() => setArrangeNotice(null), durationMs);
+    },
+    []
+  );
+
+  const runZoneSync = useCallback(
+    (
+      prevPallets: PalletRecord[],
+      targetLayout: ReturnType<typeof computeLayout>,
+      targetZoneId: WarehouseZoneId,
+      preserveLockIds?: ReadonlySet<string>,
+      countOnlyIds?: ReadonlySet<string>
+    ): { pallets: PalletRecord[]; movedCount: number } => {
+      if (targetLayout.total <= 0) return { pallets: prevPallets, movedCount: 0 };
+
+      const cleared = prevPallets.map((p) => {
+        if (preserveLockIds?.has(p.id)) return p;
+        return p.slotLocked ? { ...p, slotLocked: false } : p;
+      });
+
+      const lockedSlots = new Map<string, number>();
+      if (preserveLockIds && preserveLockIds.size > 0) {
+        for (const p of cleared) {
+          if (!preserveLockIds.has(p.id) || p.dateOut || p.putAwayVerified === false) continue;
+          if (typeof p.slotIndex === 'number' && p.slotIndex >= 0 && p.slotIndex < targetLayout.total) {
+            lockedSlots.set(p.id, p.slotIndex);
+          }
+        }
+      }
+
+      const abcInfo = computeAbcClassification(cleared);
+      const targetMap = computeZoneTargetLayout(
+        cleared,
+        targetLayout,
+        targetZoneId,
+        lockedSlots.size > 0 ? lockedSlots : undefined
+      );
+
+      let movedCount = 0;
+      const nextPallets = cleared.map((p) => {
+        if (p.dateOut) return p;
+        const assignedAbc = abcInfo.classMap.get(p.id);
+        if (p.putAwayVerified === false) {
+          return p.abcClass === assignedAbc ? p : { ...p, abcClass: assignedAbc };
+        }
+        const nextSlot = targetMap.get(p.id);
+        const resolvedSlot = typeof nextSlot === 'number' ? nextSlot : p.slotIndex;
+        const shouldCount = !countOnlyIds || countOnlyIds.has(p.id);
+        if (
+          shouldCount &&
+          typeof p.slotIndex === 'number' &&
+          typeof resolvedSlot === 'number' &&
+          resolvedSlot !== p.slotIndex
+        ) {
+          movedCount += 1;
+        }
+        if (resolvedSlot === p.slotIndex && assignedAbc === p.abcClass) {
+          return p;
+        }
+        return {
+          ...p,
+          abcClass: assignedAbc,
+          slotIndex: resolvedSlot,
+        };
+      });
+
+      return { pallets: nextPallets, movedCount };
+    },
+    []
+  );
+
+  const syncZoneLayout = useCallback(
+    (
+      targetZoneId: WarehouseZoneId,
+      opts?: {
+        basePallets?: PalletRecord[];
+        preserveLockIds?: ReadonlySet<string>;
+        countOnlyIds?: ReadonlySet<string>;
+        noticePrefix?: string;
+        durationMs?: number;
+        silent?: boolean;
+      }
+    ): { pallets: PalletRecord[]; movedCount: number } => {
+      const zStore = zonesRef.current[targetZoneId];
+      const base = opts?.basePallets ?? zStore.pallets;
+      if (!AUTO_SYNC_ZONE_LAYOUT) {
+        if (opts?.basePallets) {
+          const nextAll = {
+            ...zonesRef.current,
+            [targetZoneId]: { ...zStore, pallets: base },
+          };
+          zonesRef.current = nextAll;
+          setZones(nextAll);
+        }
+        return { pallets: base, movedCount: 0 };
+      }
+      const zLayout = computeLayout(zStore.params);
+      const { pallets: nextPallets, movedCount } = runZoneSync(
+        base,
+        zLayout,
+        targetZoneId,
+        opts?.preserveLockIds,
+        opts?.countOnlyIds
+      );
+      const nextAll = {
+        ...zonesRef.current,
+        [targetZoneId]: { ...zStore, pallets: nextPallets },
+      };
+      zonesRef.current = nextAll;
+      setZones(nextAll);
+      if (!opts?.silent) {
+        showSyncNotice(targetZoneId, movedCount, opts?.noticePrefix, opts?.durationMs);
+      }
+      return { pallets: nextPallets, movedCount };
+    },
+    [runZoneSync, showSyncNotice]
+  );
+
+  // Sync each zone once when the app opens
+  useEffect(() => {
+    if (!AUTO_SYNC_ZONE_LAYOUT || didInitSyncRef.current) return;
+    didInitSyncRef.current = true;
+    const prevAll = zonesRef.current;
+    const nextAll: Record<WarehouseZoneId, ZoneStore> = { ...prevAll };
+    let activeMoved = 0;
+    let anyChanged = false;
+    for (const zId of ZONE_ORDER) {
+      const zStore = prevAll[zId];
+      const zLayout = computeLayout(zStore.params);
+      const { pallets: nextPallets, movedCount } = runZoneSync(zStore.pallets, zLayout, zId);
+      if (nextPallets !== zStore.pallets) {
+        anyChanged = true;
+        nextAll[zId] = { ...zStore, pallets: nextPallets };
+      }
+      if (zId === zoneId) activeMoved = movedCount;
+    }
+    if (anyChanged) {
+      zonesRef.current = nextAll;
+      setZones(nextAll);
+      if (activeMoved > 0) showSyncNotice(zoneId, activeMoved);
+    }
+  }, [runZoneSync, showSyncNotice, zoneId]);
 
   const enqueueMove = useCallback((cmd: Omit<PalletMoveCommand, 'id'>) => {
     setMoveQueue((prev) => [
@@ -292,63 +466,74 @@ export default function App() {
         return locLabel(row, col, lvl, zoneId);
       };
 
-      setPallets((prev) => {
-        if (cmd.kind === 'outbound') {
-          const outDate = todayISO();
-          const outLog: MovementLogEntry = {
-            id: `mv_${Date.now()}`,
-            time: nowStr,
-            action: 'OUTBOUND',
-            fromLoc: slotToLabel(cmd.fromSlot),
-            toLoc: 'Xe tải xuất kho (3D)',
-            actor: 'Xe nâng 3D & Xe tải',
-            note: 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
-          };
-          return prev.map((p) =>
-            p.id === cmd.palletId
-              ? {
-                  ...p,
-                  dateOut: p.dateOut || outDate,
-                  movementHistory: [...(p.movementHistory || []), outLog],
-                }
-              : p
-          );
-        }
+      const currentPallets = zonesRef.current[zoneId].pallets;
 
-        if (cmd.toSlot === null) return prev;
-
-        // Check if destination slot is occupied -> swap
-        const occupant = prev.find(
-          (p) =>
-            p.id !== cmd.palletId &&
-            !palletStatus(p).out &&
-            p.slotIndex === cmd.toSlot
-        );
-
-        const moveLog: MovementLogEntry = {
-          id: `mv_${Date.now()}_m`,
+      if (cmd.kind === 'outbound') {
+        const outDate = todayISO();
+        const outLog: MovementLogEntry = {
+          id: `mv_${Date.now()}`,
           time: nowStr,
-          action: cmd.kind === 'inbound' ? 'PUT_AWAY' : 'RELOCATE',
-          fromLoc: cmd.kind === 'inbound' ? 'Xe tải nhập kho (3D)' : slotToLabel(cmd.fromSlot),
-          toLoc: slotToLabel(cmd.toSlot),
-          actor: 'Xe nâng 3D',
-          note: cmd.kind === 'inbound' ? 'Nhập hàng từ xe tải lên kệ 3D' : 'Điều chuyển vị trí kệ',
+          action: 'OUTBOUND',
+          fromLoc: slotToLabel(cmd.fromSlot),
+          toLoc: 'Xe tải xuất kho (3D)',
+          actor: 'Xe nâng 3D & Xe tải',
+          note: 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
         };
+        const afterOut = currentPallets.map((p) =>
+          p.id === cmd.palletId
+            ? {
+                ...p,
+                dateOut: p.dateOut || outDate,
+                slotLocked: false,
+                movementHistory: [...(p.movementHistory || []), outLog],
+              }
+            : p
+        );
+        syncZoneLayout(zoneId, { basePallets: afterOut });
+        return;
+      }
 
-        return prev.map((p) => {
+      if (cmd.toSlot === null) return;
+
+      // Check if destination slot is occupied -> swap
+      const occupant = currentPallets.find(
+        (p) =>
+          p.id !== cmd.palletId &&
+          !palletStatus(p).out &&
+          p.slotIndex === cmd.toSlot
+      );
+
+      const moveLog: MovementLogEntry = {
+        id: `mv_${Date.now()}_m`,
+        time: nowStr,
+        action: cmd.kind === 'inbound' ? 'PUT_AWAY' : 'RELOCATE',
+        fromLoc: cmd.kind === 'inbound' ? 'Xe tải nhập kho (3D)' : slotToLabel(cmd.fromSlot),
+        toLoc: slotToLabel(cmd.toSlot),
+        actor: 'Xe nâng 3D',
+        note: cmd.kind === 'inbound' ? 'Nhập hàng từ xe tải lên kệ 3D' : 'Điều chuyển vị trí kệ',
+      };
+
+      const isManualRelocate = cmd.kind === 'relocate';
+      setPallets((prev) =>
+        prev.map((p) => {
           if (p.id === cmd.palletId) {
             return {
               ...p,
               slotIndex: cmd.toSlot!,
+              slotLocked: isManualRelocate ? true : p.slotLocked,
               movementHistory: [...(p.movementHistory || []), moveLog],
             };
           }
           if (occupant && p.id === occupant.id) {
-            return { ...p, slotIndex: cmd.fromSlot ?? undefined };
+            return {
+              ...p,
+              slotIndex: cmd.fromSlot ?? undefined,
+              slotLocked: isManualRelocate ? true : p.slotLocked,
+            };
           }
           return p;
-        });
-      });
+        })
+      );
 
       if (cmd.toSlot !== null && layout.total > 0) {
         const { row, col, lvl } = slotIndexToRCL(cmd.toSlot, layout);
@@ -356,8 +541,30 @@ export default function App() {
         setHighlightedSlot(cmd.toSlot);
         setHighlightedLabel(`${cmd.palletCode} · ${lbl}`);
       }
+
+      if (cmd.kind === 'inbound' && cmd.source === 'putaway' && activeTabRef.current === 'warehouse') {
+        const destLabel = slotToLabel(cmd.toSlot);
+        const remainingPending = currentPallets.filter(
+          (p) => p.id !== cmd.palletId && !palletStatus(p).out && p.putAwayVerified === false
+        );
+        const nextPending = remainingPending[0] || null;
+        const returnText = nextPending
+          ? `Đã đưa ${cmd.palletCode} lên kệ ${destLabel}. Tiếp theo: ${nextPending.lpnCode || nextPending.code}`
+          : 'Đã cất xong toàn bộ pallet chờ lên kệ';
+
+        if (putAwayReturnTimerRef.current !== null) {
+          window.clearTimeout(putAwayReturnTimerRef.current);
+        }
+        putAwayReturnTimerRef.current = window.setTimeout(() => {
+          putAwayReturnTimerRef.current = null;
+          if (activeTabRef.current !== 'warehouse') return;
+          setPutAwayReturnNotice({ id: cmd.id, text: returnText });
+          setWmsSubTab('putaway');
+          setActiveTab('wms');
+        }, 800);
+      }
     },
-    [layout, zoneId, setPallets]
+    [layout, zoneId, setPallets, syncZoneLayout]
   );
 
   const handleInstantRelocate = useCallback(
@@ -404,10 +611,13 @@ export default function App() {
             return {
               ...p,
               slotIndex: toSlot,
+              slotLocked: true,
               movementHistory: [...(p.movementHistory || []), log],
             };
           }
-          if (occupant && p.id === occupant.id) return { ...p, slotIndex: fromSlot };
+          if (occupant && p.id === occupant.id) {
+            return { ...p, slotIndex: fromSlot, slotLocked: true };
+          }
           return p;
         });
       });
@@ -461,11 +671,6 @@ export default function App() {
   );
 
   const handleQuickInbound3D = useCallback(() => {
-    const used = new Set<number>(slotAssignments.values());
-    for (const q of moveQueue) {
-      if (typeof q.toSlot === 'number') used.add(q.toSlot);
-    }
-
     const templatesByZone: Record<
       WarehouseZoneId,
       Array<{
@@ -652,21 +857,12 @@ export default function App() {
       putAwayVerified: true,
       movementHistory: [],
     };
-    const previewAbc = computeAbcClassification([...pallets, draftPal]);
+    const currentPallets = zonesRef.current[zoneId].pallets;
+    const previewAbc = computeAbcClassification([...currentPallets, draftPal]);
     const effAbc = previewAbc.classMap.get(draftId) || 'B';
 
-    const { slotIndex: targetSlot, warning: putAwayWarning } = suggestPutAwaySlotWithWarning(
-      layout,
-      used,
-      tpl.storageType,
-      zoneMeta.rule,
-      effAbc,
-      expiryIso,
-      pallets,
-      slotAssignments,
-      tpl.qty * tpl.unitWeight,
-      getValueGroupKey(draftPal)
-    );
+    const targetMap = computeZoneTargetLayout([...currentPallets, draftPal], layout, zoneId);
+    const targetSlot = targetMap.get(draftId) ?? null;
     if (targetSlot === null) {
       setArrangeNoticeIsWarning(true);
       setArrangeNotice('Kho đã đầy công suất, hãy xuất bớt pallet trước khi nhập thêm.');
@@ -684,7 +880,22 @@ export default function App() {
       slotIndex: targetSlot,
     };
 
-    setPallets((prev) => [...prev, newPal]);
+    const existingIds = new Set(currentPallets.map((p) => p.id));
+    const { row, col, lvl } = slotIndexToRCL(targetSlot, layout);
+    const locStr = locLabel(row, col, lvl, zoneId);
+    if (AUTO_SYNC_ZONE_LAYOUT) {
+      syncZoneLayout(zoneId, {
+        basePallets: [...currentPallets, newPal],
+        countOnlyIds: existingIds,
+        noticePrefix: `Nhập hàng ${newPal.code} (${newPal.name}) theo ${zoneMeta.rule} → ${locStr}.`,
+        durationMs: 4500,
+      });
+    } else {
+      setPallets((prev) => [...prev, newPal]);
+      setArrangeNoticeIsWarning(false);
+      setArrangeNotice(`Nhập hàng ${newPal.code} (${newPal.name}) theo ${zoneMeta.rule} → ${locStr}.`);
+      window.setTimeout(() => setArrangeNotice(null), 4000);
+    }
     enqueueMove({
       kind: 'inbound',
       palletId: newPal.id,
@@ -694,18 +905,9 @@ export default function App() {
       toSlot: targetSlot,
     });
     setSelectedPalletId(newPal.id);
-    const { row, col, lvl } = slotIndexToRCL(targetSlot, layout);
-    const locStr = locLabel(row, col, lvl, zoneId);
     setHighlightedSlot(targetSlot);
     setHighlightedLabel(`${newPal.code} · ${locStr}`);
-    setArrangeNoticeIsWarning(!!putAwayWarning);
-    setArrangeNotice(
-      putAwayWarning
-        ? `Nhập hàng ${newPal.code} → ${locStr}. Cảnh báo: ${putAwayWarning}`
-        : `Nhập hàng ${newPal.code} (${newPal.name}) theo ${zoneMeta.rule} → ${locStr}.`
-    );
-    window.setTimeout(() => setArrangeNotice(null), putAwayWarning ? 6500 : 4000);
-  }, [slotAssignments, moveQueue, zoneId, pallets, layout, zoneMeta.rule, setPallets, enqueueMove]);
+  }, [moveQueue, zoneId, pallets, layout, zoneMeta.rule, setPallets, syncZoneLayout, enqueueMove]);
 
   const handleQuickOutbound3D = useCallback(() => {
     const busyPalletIds = new Set(
@@ -776,31 +978,57 @@ export default function App() {
       return;
     }
 
-    setPallets((prev) => prev.filter((p) => palletStatus(p).out));
-    setArrangeNotice(
-      `Đã xóa sạch ${inStockCountBefore} cục hàng trên kệ tại ${zoneMeta.label}.`
-    );
-    window.setTimeout(() => setArrangeNotice(null), 4000);
-  }, [pallets, moveQueue.length, zoneMeta.label, setPallets]);
+    const afterClear = pallets.filter((p) => palletStatus(p).out);
+    syncZoneLayout(zoneId, {
+      basePallets: afterClear,
+      noticePrefix: `Đã xóa sạch ${inStockCountBefore} cục hàng trên kệ tại ${zoneMeta.label}.`,
+      durationMs: 4000,
+    });
+  }, [pallets, moveQueue.length, zoneId, zoneMeta.label, syncZoneLayout]);
 
   const handleAddPallets = (newPallets: PalletRecord[], animateInbound: boolean) => {
-    const { pallets: assignedNew, warning: batchWarning } = assignBatchPutAwaySlots(
-      pallets,
-      newPallets,
-      layout,
-      zoneId,
-      slotAssignments
-    );
+    const currentPallets = zonesRef.current[zoneId].pallets;
+    let finalNew: PalletRecord[];
 
-    if (batchWarning) {
-      setArrangeNoticeIsWarning(true);
-      setArrangeNotice(batchWarning);
-      window.setTimeout(() => setArrangeNotice(null), 6500);
+    if (AUTO_SYNC_ZONE_LAYOUT) {
+      const maxCreatedAtMs = currentPallets.reduce(
+        (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
+        0
+      );
+      const prepared = newPallets.map((np, idx) => ({
+        ...np,
+        createdAtMs:
+          typeof np.createdAtMs === 'number'
+            ? np.createdAtMs
+            : Math.max(Date.now(), maxCreatedAtMs + 1) + idx,
+      }));
+      const existingIds = new Set(currentPallets.map((p) => p.id));
+      const { pallets: syncedAll } = syncZoneLayout(zoneId, {
+        basePallets: [...currentPallets, ...prepared],
+        countOnlyIds: existingIds,
+      });
+      const newIds = new Set(prepared.map((p) => p.id));
+      finalNew = syncedAll.filter((p) => newIds.has(p.id));
+    } else {
+      const { pallets: assignedNew, warning: batchWarning } = assignBatchPutAwaySlots(
+        currentPallets,
+        newPallets,
+        layout,
+        zoneId,
+        slotAssignments
+      );
+      if (batchWarning) {
+        setArrangeNoticeIsWarning(true);
+        setArrangeNotice(batchWarning);
+        window.setTimeout(() => setArrangeNotice(null), 6500);
+      }
+      finalNew = assignedNew;
+      setPallets((prev) => [...prev, ...assignedNew]);
     }
 
     const inboundCommands: Omit<PalletMoveCommand, 'id'>[] = [];
     if (animateInbound) {
-      assignedNew.forEach((np) => {
+      finalNew.forEach((np) => {
         if (palletStatus(np).out) return;
         if (typeof np.slotIndex === 'number') {
           inboundCommands.push({
@@ -815,7 +1043,6 @@ export default function App() {
       });
     }
 
-    setPallets((prev) => [...prev, ...assignedNew]);
     if (animateInbound && inboundCommands.length > 0) {
       inboundCommands.forEach((cmd) => enqueueMove(cmd));
       setActiveTab('warehouse');
@@ -867,28 +1094,29 @@ export default function App() {
         }
       }
 
-      setPallets((prev) =>
-        prev.map((p) =>
-          selectedIds.includes(p.id)
-            ? {
-                ...p,
-                dateOut: outDate,
-                movementHistory: [
-                  ...(p.movementHistory || []),
-                  {
-                    id: `mv_${Date.now()}_io`,
-                    time: nowStr,
-                    action: 'OUTBOUND',
-                    fromLoc: 'Kệ kho',
-                    toLoc: `Xe ${record.truck || record.cont || 'Xuất kho'}`,
-                    actor: record.person || 'Thủ kho',
-                    note: `Xuất theo ${record.strategy || zoneMeta.rule}`,
-                  },
-                ],
-              }
-            : p
-        )
+      const currentPallets = zonesRef.current[zoneId].pallets;
+      const afterOut = currentPallets.map((p) =>
+        selectedIds.includes(p.id)
+          ? {
+              ...p,
+              dateOut: outDate,
+              slotLocked: false,
+              movementHistory: [
+                ...(p.movementHistory || []),
+                {
+                  id: `mv_${Date.now()}_io`,
+                  time: nowStr,
+                  action: 'OUTBOUND' as const,
+                  fromLoc: 'Kệ kho',
+                  toLoc: `Xe ${record.truck || record.cont || 'Xuất kho'}`,
+                  actor: record.person || 'Thủ kho',
+                  note: `Xuất theo ${record.strategy || zoneMeta.rule}`,
+                },
+              ],
+            }
+          : p
       );
+      syncZoneLayout(zoneId, { basePallets: afterOut });
     }
   };
 
@@ -902,8 +1130,9 @@ export default function App() {
   };
 
   const handleFinalizeAsnToPallets = (updatedAsn: AsnRecord, createdPallets: PalletRecord[]) => {
+    const currentPallets = zonesRef.current[zoneId].pallets;
     const { pallets: assignedPallets, warning: batchWarning } = assignBatchPutAwaySlots(
-      pallets,
+      currentPallets,
       createdPallets,
       layout,
       zoneId,
@@ -915,11 +1144,24 @@ export default function App() {
       window.setTimeout(() => setArrangeNotice(null), 6500);
     }
     setAsns((prev) => prev.map((a) => (a.id === updatedAsn.id ? updatedAsn : a)));
-    setPallets((prev) => [...prev, ...assignedPallets]);
+    if (AUTO_SYNC_ZONE_LAYOUT) {
+      syncZoneLayout(zoneId, {
+        basePallets: [...currentPallets, ...assignedPallets],
+        countOnlyIds: new Set(currentPallets.map((p) => p.id)),
+      });
+    } else {
+      setPallets((prev) => [...prev, ...assignedPallets]);
+    }
   };
 
-  const handleConfirmPutAway3D = (palletId: string, targetSlot: number, actor: string) => {
-    const pal = pallets.find((p) => p.id === palletId);
+  const handleConfirmPutAway3D = (
+    palletId: string,
+    targetSlot: number,
+    actor: string,
+    lockSlot?: boolean
+  ) => {
+    const currentPallets = zonesRef.current[zoneId].pallets;
+    const pal = currentPallets.find((p) => p.id === palletId);
     if (!pal) return;
     const nowStr = nowLocalISO().replace('T', ' ');
     const targetLabel =
@@ -930,32 +1172,45 @@ export default function App() {
           })()
         : `Slot ${targetSlot}`;
 
-    setPallets((prev) =>
-      prev.map((p) =>
-        p.id === palletId
-          ? {
-              ...p,
-              slotIndex: targetSlot,
-              putAwayVerified: true,
-              movementHistory: [
-                ...(p.movementHistory || []),
-                {
-                  id: `mv_${Date.now()}_pa`,
-                  time: nowStr,
-                  action: 'PUT_AWAY',
-                  fromLoc: 'Bãi xe nhập / xuất',
-                  toLoc: targetLabel,
-                  actor,
-                  note:
-                    zoneMeta.rule === 'LIFO'
-                      ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (LIFO · nặng dưới nhẹ trên)`
-                      : `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} · tầng ABC)`,
-                },
-              ],
-            }
-          : p
-      )
+    const existingIds = new Set(currentPallets.map((p) => p.id));
+    existingIds.delete(palletId);
+
+    const updatedPallets = currentPallets.map((p) =>
+      p.id === palletId
+        ? {
+            ...p,
+            slotIndex: targetSlot,
+            slotLocked: lockSlot ? true : false,
+            putAwayVerified: true,
+            movementHistory: [
+              ...(p.movementHistory || []),
+              {
+                id: `mv_${Date.now()}_pa`,
+                time: nowStr,
+                action: 'PUT_AWAY' as const,
+                fromLoc: 'Bãi xe nhập / xuất',
+                toLoc: targetLabel,
+                actor,
+                note: lockSlot
+                  ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (Khác gợi ý · tạm khóa)`
+                  : zoneMeta.rule === 'LIFO'
+                  ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (LIFO · nặng dưới nhẹ trên)`
+                  : `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} · tầng ABC)`,
+              },
+            ],
+          }
+        : p
     );
+
+    if (AUTO_SYNC_ZONE_LAYOUT) {
+      syncZoneLayout(zoneId, {
+        basePallets: updatedPallets,
+        preserveLockIds: lockSlot ? new Set([palletId]) : undefined,
+        countOnlyIds: existingIds,
+      });
+    } else {
+      setPallets(updatedPallets);
+    }
 
     if (pal.asnCode) {
       setAsns((prev) =>
@@ -978,6 +1233,7 @@ export default function App() {
 
     enqueueMove({
       kind: 'inbound',
+      source: 'putaway',
       palletId: pal.id,
       palletCode: pal.code,
       palletName: pal.name,
@@ -1170,14 +1426,6 @@ export default function App() {
             {abcResult.summary.B.count} ({abcResult.summary.B.valuePct.toFixed(0)}%) · C:{' '}
             {abcResult.summary.C.count} ({abcResult.summary.C.valuePct.toFixed(0)}%)
           </span>
-          <button
-            type="button"
-            onClick={handleAutoArrangeAbc}
-            className="bg-white hover:bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#0f766e] text-[#0f172a] px-3 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
-          >
-            <Layers className="w-3.5 h-3.5 text-[#0f766e]" />
-            Sắp xếp {zoneMeta.rule}
-          </button>
         </div>
       </div>
 
@@ -1328,7 +1576,6 @@ export default function App() {
               }
             }}
             onRelocateByLocation={handleRelocateByLocation}
-            onAutoArrangeAbc={handleAutoArrangeAbc}
           />
         </div>
       )}
@@ -1357,6 +1604,10 @@ export default function App() {
           ioRecords={ioRecords}
           layout={layout}
           slotAssignments={slotAssignments}
+          subTab={wmsSubTab}
+          onSubTabChange={setWmsSubTab}
+          putAwayReturnNotice={putAwayReturnNotice}
+          onClearPutAwayReturnNotice={clearPutAwayReturnNotice}
           onAddAsn={handleAddAsn}
           onUpdateAsn={handleUpdateAsn}
           onFinalizeAsnToPallets={handleFinalizeAsnToPallets}
