@@ -108,7 +108,9 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
     setFormMsg(null);
   }, [zoneId]);
 
-  const inStockPallets = pallets.filter((p) => !palletStatus(p).out && !p.staged);
+  const inStockPallets = pallets.filter(
+    (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
+  );
   const visiblePalletChoices = inStockPallets
     .filter((p) => {
       if (!palletSearch.trim()) return true;

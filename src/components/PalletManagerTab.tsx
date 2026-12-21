@@ -116,11 +116,13 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   const [docFiles, setDocFiles] = useState<Record<string, UploadedFileItem[]>>({});
   const [sealPhotos, setSealPhotos] = useState<UploadedFileItem[]>([]);
   const [animateInboundOnAdd, setAnimateInboundOnAdd] = useState(true);
+  const [directToRack, setDirectToRack] = useState(false);
+  const [pendingDeletePallet, setPendingDeletePallet] = useState<PalletRecord | null>(null);
   const [formMsg, setFormMsg] = useState<{ text: string; kind: 'ok' | 'err' } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<
-    'all' | 'in' | 'out' | 'expiring' | 'expired' | 'quarantine' | 'locked'
+    'all' | 'in' | 'pending_putaway' | 'out' | 'expiring' | 'expired' | 'quarantine' | 'locked'
   >('all');
 
   const zoneCategories = useMemo(() => getCategoriesForZone(zoneId), [zoneId]);
@@ -153,6 +155,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     if (zoneId !== 'cold') {
       setExpiry('');
     }
+    setDirectToRack(false);
+    setPendingDeletePallet(null);
     setFormMsg(null);
   }, [zoneId]);
 
@@ -253,6 +257,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     setCheckedDocs([]);
     setDocFiles({});
     setSealPhotos([]);
+    setDirectToRack(false);
   };
 
   const handleToggleDoc = (docType: string) => {
@@ -460,7 +465,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           mfgDate: effMfg,
           qcStatus,
           storageType,
-          putAwayVerified: true,
+          putAwayVerified: directToRack ? true : false,
           parentBatch: baseCode,
           batchIndex: `${i}/${count}`,
           name: trimmedName,
@@ -494,7 +499,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         mfgDate: effMfg,
         qcStatus,
         storageType,
-        putAwayVerified: true,
+        putAwayVerified: directToRack ? true : false,
         name: trimmedName,
         dateIn,
         dateOut,
@@ -508,7 +513,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       });
     }
 
-    onAddPallets(created, animateInboundOnAdd && !dateOut, { redirectToWms: true });
+    onAddPallets(created, directToRack ? animateInboundOnAdd && !dateOut : false, {
+      redirectToWms: !directToRack,
+    });
     resetForm();
     setFormMsg({
       text:
@@ -582,12 +589,14 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   let totalExpiring = 0;
   let totalExpired = 0;
   for (const p of pallets) {
-    totalWeight += (p.qty || 0) * (p.unitWeight || 0);
-    totalValue += (p.qty || 0) * (p.price || 0);
     const st = palletStatus(p);
-    if (!st.out) totalIn++;
-    if (p.expiry && st.expiryState === 'expiring') totalExpiring++;
-    if (p.expiry && st.expiryState === 'expired') totalExpired++;
+    if (p.putAwayVerified !== false && !p.staged) {
+      totalWeight += (p.qty || 0) * (p.unitWeight || 0);
+      totalValue += (p.qty || 0) * (p.price || 0);
+      if (!st.out) totalIn++;
+      if (p.expiry && st.expiryState === 'expiring') totalExpiring++;
+      if (p.expiry && st.expiryState === 'expired') totalExpired++;
+    }
   }
 
   const filteredList = pallets
@@ -617,7 +626,15 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       }
       if (filterStatus !== 'all') {
         const st = palletStatus(p);
-        if (filterStatus === 'in' && st.out) return false;
+        if (filterStatus === 'in' && (st.out || p.staged || p.putAwayVerified === false)) {
+          return false;
+        }
+        if (
+          filterStatus === 'pending_putaway' &&
+          (st.out || p.staged || p.putAwayVerified !== false)
+        ) {
+          return false;
+        }
         if (filterStatus === 'out' && !st.out) return false;
         if (filterStatus === 'expiring' && (!p.expiry || st.expiryState !== 'expiring')) return false;
         if (filterStatus === 'expired' && (!p.expiry || st.expiryState !== 'expired')) return false;
@@ -678,20 +695,33 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
 
       {/* Create / Edit Form */}
       <form onSubmit={handleSubmit} className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-5">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <h3 className="text-sm font-semibold text-[#0f766e]">
             {editId ? `Chỉnh sửa Pallet (${code})` : 'Thêm / Nhập Pallet Mới'}
           </h3>
           {!editId && (
-            <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={animateInboundOnAdd}
-                onChange={(e) => setAnimateInboundOnAdd(e.target.checked)}
-                className="accent-[#0f766e]"
-              />
-              <span>Tự động chạy xe nâng nhập kho 3D khi xem sơ đồ</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={directToRack}
+                  onChange={(e) => setDirectToRack(e.target.checked)}
+                  className="accent-[#0f766e]"
+                />
+                <span>Nhập thẳng lên kệ (bỏ qua Quy trình nhập)</span>
+              </label>
+              {directToRack && (
+                <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={animateInboundOnAdd}
+                    onChange={(e) => setAnimateInboundOnAdd(e.target.checked)}
+                    className="accent-[#0f766e]"
+                  />
+                  <span>Tự động chạy xe nâng nhập kho 3D khi xem sơ đồ</span>
+                </label>
+              )}
+            </div>
           )}
         </div>
 
@@ -1176,6 +1206,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             >
               <option value="all">Tất cả trạng thái</option>
               <option value="in">Đang tồn kho</option>
+              <option value="pending_putaway">Chờ nhập kho</option>
               <option value="out">Đã xuất kho</option>
               <option value="expiring">Cận hạn (≤60 ngày)</option>
               <option value="expired">Đã hết hạn</option>
@@ -1184,6 +1215,34 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             </select>
           </div>
         </div>
+
+        {pendingDeletePallet && (
+          <div className="bg-[#fffbeb] border border-[#f59e0b] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-[#92400e] font-medium">
+              Pallet <b>{pendingDeletePallet.code}</b> đã gắn{' '}
+              <b>{pendingDeletePallet.asnCode}</b>, xoá sẽ làm lệch ASN. Bạn có chắc muốn xoá?
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeletePallet(null)}
+                className="bg-white hover:bg-[#f8fafc] border border-[#cbd5e1] text-[#334155] px-3 py-1 text-xs cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeletePallet(pendingDeletePallet.id);
+                  setPendingDeletePallet(null);
+                }}
+                className="bg-[#dc2626] hover:bg-[#b91c1c] text-white font-semibold px-3 py-1 text-xs cursor-pointer"
+              >
+                Xác nhận xoá
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="overflow-x-auto border border-[#dbe3ec]">
           <table className="w-full border-collapse text-xs">
@@ -1211,6 +1270,10 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                           <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-[#fef3c7] text-[#b45309] border border-[#fcd34d]">
                             Chờ giao · {p.staged.doCode}
                           </span>
+                        ) : !st.out && p.putAwayVerified === false ? (
+                          <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-[#fef3c7] text-[#b45309] border border-[#fcd34d]">
+                            Chờ nhập kho
+                          </span>
                         ) : reservedDo ? (
                           <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-[#fffbeb] text-[#b45309] border border-[#fde68a]">
                             Giữ cho {reservedDo}
@@ -1227,9 +1290,18 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         {!st.out && !p.staged && (
                           <button
                             type="button"
+                            disabled={p.putAwayVerified === false}
                             onClick={() => onLocateIn3D(p.id)}
-                            className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#0f766e] px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                            title="Xem & Di chuyển trong kho 3D"
+                            className={`bg-[#f8fafc] border border-[#cbd5e1] px-2 py-1 text-[11px] inline-flex items-center gap-1 ${
+                              p.putAwayVerified === false
+                                ? 'text-[#94a3b8] opacity-50 cursor-not-allowed'
+                                : 'hover:bg-[#e2e8f0] text-[#0f766e] cursor-pointer'
+                            }`}
+                            title={
+                              p.putAwayVerified === false
+                                ? 'Pallet chờ nhập kho — chưa lên kệ 3D'
+                                : 'Xem & Di chuyển trong kho 3D'
+                            }
                           >
                             <MapPin className="w-3 h-3" />
                             3D
@@ -1253,7 +1325,13 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeletePallet(p.id)}
+                          onClick={() => {
+                            if (!st.out && p.putAwayVerified === false && p.asnCode) {
+                              setPendingDeletePallet(p);
+                            } else {
+                              onDeletePallet(p.id);
+                            }
+                          }}
                           className="bg-[#dc2626]/15 hover:bg-[#dc2626] border border-[#dc2626]/40 text-[#b91c1c] hover:text-white px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Trash2 className="w-3 h-3" />

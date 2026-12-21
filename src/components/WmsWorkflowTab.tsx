@@ -73,6 +73,8 @@ interface PalletProductOption {
   totalQty: number;
   maxCreatedAtMs: number;
   isRecent: boolean;
+  isPending: boolean;
+  linkedPalletIds: string[];
 }
 
 interface WmsWorkflowTabProps {
@@ -91,7 +93,11 @@ interface WmsWorkflowTabProps {
   onClearRecentPalletBatch?: () => void;
   onAddAsn: (asn: AsnRecord) => void;
   onUpdateAsn: (asn: AsnRecord) => void;
-  onFinalizeAsnToPallets: (asn: AsnRecord, createdPallets: PalletRecord[]) => void;
+  onFinalizeAsnToPallets: (
+    asn: AsnRecord,
+    createdPallets: PalletRecord[],
+    updatedPallets?: PalletRecord[]
+  ) => void;
   onConfirmPutAway3D: (
     palletId: string,
     targetSlot: number,
@@ -167,6 +173,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   );
   const [asnMsg, setAsnMsg] = useState<string | null>(null);
   const [selectedProductKey, setSelectedProductKey] = useState<string>('');
+  const [linkedPalletIds, setLinkedPalletIds] = useState<string[]>([]);
   const lastAppliedBatchTsRef = useRef<number | null>(null);
 
   // Step 2-4 Active ASN Selection
@@ -218,49 +225,73 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
 
   const palletProductOptions = useMemo<PalletProductOption[]>(() => {
     const recentIds = new Set(recentPalletBatch?.ids || []);
-    const map = new Map<string, PalletRecord[]>();
+    const pendingMap = new Map<string, PalletRecord[]>();
+    const templateMap = new Map<string, PalletRecord[]>();
+
     pallets.forEach((p) => {
-      if (palletStatus(p).out && !recentIds.has(p.id)) return;
-      const key =
+      if (palletStatus(p).out || p.staged) return;
+      const baseKey =
         (p.skuCode || '').trim().toUpperCase() || p.name.trim().toLowerCase();
-      if (!key) return;
-      const list = map.get(key) || [];
-      list.push(p);
-      map.set(key, list);
+      if (!baseKey) return;
+
+      if (p.putAwayVerified === false) {
+        if (p.asnCode) return;
+        const list = pendingMap.get(baseKey) || [];
+        list.push(p);
+        pendingMap.set(baseKey, list);
+      } else {
+        const list = templateMap.get(baseKey) || [];
+        list.push(p);
+        templateMap.set(baseKey, list);
+      }
     });
 
-    const options: PalletProductOption[] = [];
-    map.forEach((items, key) => {
-      let representative = items[items.length - 1];
-      let maxCreatedAtMs = 0;
-      let totalQty = 0;
-      let isRecent = false;
-      items.forEach((item) => {
-        totalQty += item.qty;
-        const ts = typeof item.createdAtMs === 'number' ? item.createdAtMs : 0;
-        if (ts >= maxCreatedAtMs) {
-          maxCreatedAtMs = ts;
-          representative = item;
-        }
-        if (recentIds.has(item.id)) {
-          isRecent = true;
-        }
+    const buildGroupOptions = (
+      sourceMap: Map<string, PalletRecord[]>,
+      isPending: boolean
+    ): PalletProductOption[] => {
+      const list: PalletProductOption[] = [];
+      sourceMap.forEach((items, baseKey) => {
+        let representative = items[items.length - 1];
+        let maxCreatedAtMs = 0;
+        let totalQty = 0;
+        let isRecent = false;
+        items.forEach((item) => {
+          totalQty += item.qty;
+          const ts = typeof item.createdAtMs === 'number' ? item.createdAtMs : 0;
+          if (ts >= maxCreatedAtMs) {
+            maxCreatedAtMs = ts;
+            representative = item;
+          }
+          if (recentIds.has(item.id)) {
+            isRecent = true;
+          }
+        });
+        const palletCodes = Array.from(
+          new Set(items.map((item) => item.parentBatch || item.code).filter(Boolean))
+        ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        list.push({
+          key: `${isPending ? 'pending' : 'tpl'}::${baseKey}`,
+          representative,
+          palletCodes,
+          palletCount: items.length,
+          totalQty,
+          maxCreatedAtMs,
+          isRecent,
+          isPending,
+          linkedPalletIds: isPending ? items.map((item) => item.id) : [],
+        });
       });
-      const palletCodes = Array.from(
-        new Set(items.map((item) => item.parentBatch || item.code).filter(Boolean))
-      ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-      options.push({
-        key,
-        representative,
-        palletCodes,
-        palletCount: items.length,
-        totalQty,
-        maxCreatedAtMs,
-        isRecent,
-      });
-    });
+      return list;
+    };
+
+    const options = [
+      ...buildGroupOptions(pendingMap, true),
+      ...buildGroupOptions(templateMap, false),
+    ];
 
     options.sort((a, b) => {
+      if (a.isPending !== b.isPending) return a.isPending ? -1 : 1;
       if (a.isRecent !== b.isRecent) return a.isRecent ? -1 : 1;
       return b.maxCreatedAtMs - a.maxCreatedAtMs;
     });
@@ -270,7 +301,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const recentBannerInfo = useMemo(() => {
     if (!recentPalletBatch || recentPalletBatch.ids.length === 0) return null;
     const idSet = new Set(recentPalletBatch.ids);
-    const matched = pallets.filter((p) => idSet.has(p.id));
+    const matched = pallets.filter((p) => idSet.has(p.id) && p.putAwayVerified === false && !p.asnCode);
     if (matched.length === 0) return null;
     const codes = Array.from(
       new Set(matched.map((p) => p.parentBatch || p.code).filter(Boolean))
@@ -305,6 +336,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     setSupplier(rep.company || rep.delivererName || '');
     setExpectedQty(String(Math.max(1, opt.totalQty)));
     setPalletCount(String(Math.max(1, opt.palletCount)));
+    setLinkedPalletIds(opt.isPending ? [...opt.linkedPalletIds] : []);
     setAsnCode(generateStandardLotCode(nextGroup, today, nextSeq));
     setAsnMsg(null);
   };
@@ -321,6 +353,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     setPlannedExpiry('');
     setExpectedQty('120');
     setPalletCount('2');
+    setLinkedPalletIds([]);
     setUnit('thùng');
     setUnitWeight('8');
     setPrice('180000');
@@ -356,6 +389,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       setSkuCode(generateSkuCode(defCat, itemName || 'SP', existingSkus));
     }
     setSelectedProductKey('');
+    setLinkedPalletIds([]);
     lastAppliedBatchTsRef.current = null;
     setActiveAsnId(asns[0]?.id ?? null);
     setSelectedPutAwayId(null);
@@ -373,7 +407,9 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       return;
     }
     if (lastAppliedBatchTsRef.current === recentPalletBatch.createdAt) return;
-    const recentOpt = palletProductOptions.find((o) => o.isRecent);
+    const recentOpt =
+      palletProductOptions.find((o) => o.isPending && o.isRecent) ||
+      palletProductOptions.find((o) => o.isRecent);
     if (!recentOpt) return;
     lastAppliedBatchTsRef.current = recentPalletBatch.createdAt;
     setSelectedProductKey(recentOpt.key);
@@ -401,8 +437,31 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       setAsnMsg('Khu C (FEFO) bắt buộc nhập Hạn sử dụng dự kiến.');
       return;
     }
-    const qtyNum = Math.max(1, parseInt(expectedQty, 10) || 1);
-    const pCount = Math.max(1, parseInt(palletCount, 10) || 1);
+    const validLinkedIds = linkedPalletIds.filter((id) =>
+      pallets.some(
+        (p) =>
+          p.id === id &&
+          !palletStatus(p).out &&
+          !p.staged &&
+          p.putAwayVerified === false &&
+          !p.asnCode
+      )
+    );
+    const linkedPalletsNow = validLinkedIds
+      .map((id) => pallets.find((p) => p.id === id))
+      .filter((p): p is PalletRecord => Boolean(p));
+
+    const qtyNum =
+      linkedPalletsNow.length > 0
+        ? Math.max(
+            1,
+            linkedPalletsNow.reduce((sum, p) => sum + (p.qty || 0), 0)
+          )
+        : Math.max(1, parseInt(expectedQty, 10) || 1);
+    const pCount =
+      linkedPalletsNow.length > 0
+        ? linkedPalletsNow.length
+        : Math.max(1, parseInt(palletCount, 10) || 1);
     const effGroup = (productGroup.trim() || category || deriveProductGroup(itemName)).toUpperCase();
     const effSku = skuCode.trim() || generateSkuCode(category, itemName, existingSkus);
     const mfg = todayISO();
@@ -452,7 +511,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       lpnList: [],
       scannedLpns: [],
       varianceConfirmed: false,
-      createdPalletIds: [],
+      createdPalletIds: validLinkedIds,
       putAwayDoneIds: [],
     };
     onAddAsn(newAsn);
@@ -470,8 +529,11 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     setItemName('');
     setPlannedExpiry('');
     setSelectedProductKey('');
+    setLinkedPalletIds([]);
     setAsnMsg(
-      `Đã tạo lô ${effLot} · SKU ${effSku} · GS1-128: ${gs1.hri}`
+      validLinkedIds.length > 0
+        ? `Đã tạo lô ${effLot} và gắn ${validLinkedIds.length} pallet chờ nhập · SKU ${effSku}`
+        : `Đã tạo lô ${effLot} · SKU ${effSku} · GS1-128: ${gs1.hri}`
     );
   };
 
@@ -568,17 +630,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     }
 
     const today = todayISO();
-    const created: PalletRecord[] = [];
-    const codePrefix = 'PL';
-    const asnTail = asn.asnCode
-      .slice(-4)
-      .replace(/-+/g, '-')
-      .replace(/^-|-$/g, '')
-      .trim();
-    const baseCode = [codePrefix, asnTail].filter(Boolean).join('-');
-    const passCount = Math.max(1, asn.palletCount);
-    const qtyPer = Math.floor(asn.passedQty / passCount);
-    let rem = asn.passedQty % passCount;
     const effGroup = (asn.productGroup || deriveProductGroup(asn.itemName)).toUpperCase();
     const effCategory = asn.category || defaultCategoryForZone(zoneId);
     const effSku = asn.skuCode || generateSkuCode(effCategory, asn.itemName, existingSkus);
@@ -594,6 +645,139 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       0
     );
     const baseCreatedAtMs = Math.max(Date.now(), maxCreatedAtMs + 1);
+
+    const linkedExisting = (asn.createdPalletIds || [])
+      .map((id) => pallets.find((p) => p.id === id))
+      .filter((p): p is PalletRecord => Boolean(p));
+
+    if (linkedExisting.length > 0) {
+      const passCount = linkedExisting.length;
+      const qtyPer = Math.floor(asn.passedQty / passCount);
+      let rem = asn.passedQty % passCount;
+      const updatedLinked: PalletRecord[] = linkedExisting.map((orig, i) => {
+        const subQty = qtyPer + (rem > 0 ? 1 : 0);
+        if (rem > 0) rem--;
+        const lpn =
+          asn.lpnList[i] ||
+          orig.lpnCode ||
+          ['LPN', orig.code, String(i + 1)].filter(Boolean).join('-');
+        return {
+          ...orig,
+          skuCode: effSku,
+          category: effCategory,
+          gs1Barcode: effGs1,
+          productGroup: effGroup,
+          lpnCode: lpn,
+          lotNumber: asn.lotNumber,
+          supplierLot: asn.supplierLot,
+          mfgDate: asn.mfgDate,
+          name: asn.itemName,
+          qty: subQty,
+          unit: asn.unit,
+          price: asn.price,
+          unitWeight: asn.unitWeight,
+          expiry: asn.expiryDate,
+          delivererName: asn.supplier || orig.delivererName,
+          truckPlate: asn.truckPlate || orig.truckPlate,
+          company: asn.supplier || orig.company,
+          qcStatus: 'available',
+          qcInspector: asn.qcInspector,
+          storageType: asn.storageType,
+          asnCode: asn.asnCode,
+          putAwayVerified: false,
+          slotIndex: undefined,
+          slotLocked: false,
+          movementHistory: [
+            ...(orig.movementHistory || []),
+            {
+              id: `mv_${Date.now()}_${i}`,
+              time: nowLocalISO().replace('T', ' '),
+              action: 'QC_PASSED',
+              fromLoc: asn.dock,
+              toLoc: 'Staging Area',
+              actor: asn.qcInspector,
+              note: `Đạt QC · SKU ${effSku} · Mã lô ${asn.lotNumber} · Tem ${lpn}`,
+            },
+          ],
+        };
+      });
+
+      const createdQuarantine: PalletRecord[] = [];
+      if (asn.failedQty > 0) {
+        const qBaseCode = linkedExisting[0].parentBatch || linkedExisting[0].code;
+        const qLpn =
+          asn.lpnList[passCount] || ['LPN', qBaseCode, 'Q'].filter(Boolean).join('-');
+        createdQuarantine.push({
+          id: `p_${baseCreatedAtMs}_q_${Math.random().toString(36).slice(2, 6)}`,
+          code: [qBaseCode, 'Q'].filter(Boolean).join('-'),
+          createdAtMs: baseCreatedAtMs + passCount,
+          skuCode: effSku,
+          category: effCategory,
+          gs1Barcode: effGs1,
+          lpnCode: qLpn,
+          productGroup: effGroup,
+          lotNumber: asn.lotNumber,
+          supplierLot: asn.supplierLot,
+          mfgDate: asn.mfgDate,
+          name: `${asn.itemName} (Biệt trữ QC)`,
+          dateIn: today,
+          dateOut: '',
+          qty: asn.failedQty,
+          unit: asn.unit,
+          price: asn.price,
+          unitWeight: asn.unitWeight,
+          expiry: asn.expiryDate,
+          note: `Hàng không đạt QC từ ${asn.asnCode}`,
+          receiverName: 'Thủ kho ca trực',
+          delivererName: asn.supplier,
+          truckPlate: asn.truckPlate,
+          company: asn.supplier,
+          qcStatus: 'quarantine',
+          qcInspector: asn.qcInspector,
+          storageType: asn.storageType,
+          asnCode: asn.asnCode,
+          putAwayVerified: false,
+          movementHistory: [
+            {
+              id: `mv_${Date.now()}_q`,
+              time: nowLocalISO().replace('T', ' '),
+              action: 'QC_QUARANTINE',
+              fromLoc: 'Staging Area',
+              toLoc: 'Khu Biệt Trữ',
+              actor: asn.qcInspector,
+              note: `Tách biệt trữ ${asn.failedQty} ${asn.unit} lỗi`,
+            },
+          ],
+        });
+      }
+
+      onFinalizeAsnToPallets(
+        {
+          ...asn,
+          stage: 'putaway_ready',
+          createdPalletIds: [
+            ...updatedLinked.map((p) => p.id),
+            ...createdQuarantine.map((p) => p.id),
+          ],
+        },
+        createdQuarantine,
+        updatedLinked
+      );
+      setSubTab('putaway');
+      return;
+    }
+
+    const created: PalletRecord[] = [];
+    const codePrefix = 'PL';
+    const asnTail = asn.asnCode
+      .slice(-4)
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .trim();
+    const baseCode = [codePrefix, asnTail].filter(Boolean).join('-');
+    const passCount = Math.max(1, asn.palletCount);
+    const qtyPer = Math.floor(asn.passedQty / passCount);
+    let rem = asn.passedQty % passCount;
 
     for (let i = 0; i < passCount; i++) {
       const subQty = qtyPer + (rem > 0 ? 1 : 0);
@@ -703,16 +887,32 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   };
 
   // Step 5 Put-away list
-  const pendingPutAwayPallets = pallets.filter(
-    (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified === false
+  const asnStageByCode = useMemo(
+    () => new Map(asns.map((a) => [a.asnCode, a.stage])),
+    [asns]
   );
+  const pendingPutAwayPallets = pallets.filter((p) => {
+    if (palletStatus(p).out || p.staged || p.putAwayVerified !== false) return false;
+    if (!p.asnCode) return false;
+    const st = asnStageByCode.get(p.asnCode);
+    return !st || st === 'putaway_ready' || st === 'completed';
+  });
   const activePutAwayPallet =
     pendingPutAwayPallets.find((p) => p.id === selectedPutAwayId) ||
     pendingPutAwayPallets[0] ||
     null;
 
+  const putAwayAbcResult = useMemo(() => {
+    if (!activePutAwayPallet) return abcResult;
+    return computeAbcClassification(
+      pallets.map((p) =>
+        p.id === activePutAwayPallet.id ? { ...p, putAwayVerified: true } : p
+      )
+    );
+  }, [pallets, activePutAwayPallet, abcResult]);
+
   const activePutAwayAbc = activePutAwayPallet
-    ? abcResult.classMap.get(activePutAwayPallet.id) || 'B'
+    ? putAwayAbcResult.classMap.get(activePutAwayPallet.id) || 'B'
     : 'B';
 
   const occupiedPutAwaySlots = useMemo(() => {
@@ -901,7 +1101,9 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   };
 
   // Step 7 Cycle Count Handlers
-  const inStockPallets = pallets.filter((p) => !palletStatus(p).out && !p.staged);
+  const inStockPallets = pallets.filter(
+    (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
+  );
 
   const handleCreateCycleCount = () => {
     const target = inStockPallets.find((p) => p.id === ccPalletId) || inStockPallets[0];
@@ -1079,7 +1281,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   return (
                     <option key={opt.key} value={opt.key}>
                       {codeLabel} - {opt.representative.name}
-                      {opt.isRecent ? ' · Mới tạo' : ''}
+                      {opt.isPending ? ' · Chờ nhập kho' : ' · Mẫu SP'}
+                      {opt.isRecent ? ' (Mới tạo)' : ''}
                     </option>
                   );
                 })}
@@ -1209,9 +1412,19 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   type="number"
                   min={1}
                   value={expectedQty}
+                  readOnly={linkedPalletIds.length > 0}
                   onChange={(e) => setExpectedQty(e.target.value)}
-                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
+                  className={`w-full border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular ${
+                    linkedPalletIds.length > 0
+                      ? 'bg-[#e2e8f0]/60 text-[#475569] cursor-not-allowed'
+                      : 'bg-[#f8fafc] text-[#0f172a]'
+                  }`}
                 />
+                {linkedPalletIds.length > 0 && (
+                  <div className="text-[10px] text-[#0f766e] mt-1">
+                    Lấy từ pallet đã tạo ở Quản lý Pallet
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-[11px] text-[#64748b] mb-1">Số pallet dự kiến</label>
@@ -1219,9 +1432,19 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   type="number"
                   min={1}
                   value={palletCount}
+                  readOnly={linkedPalletIds.length > 0}
                   onChange={(e) => setPalletCount(e.target.value)}
-                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
+                  className={`w-full border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular ${
+                    linkedPalletIds.length > 0
+                      ? 'bg-[#e2e8f0]/60 text-[#475569] cursor-not-allowed'
+                      : 'bg-[#f8fafc] text-[#0f172a]'
+                  }`}
                 />
+                {linkedPalletIds.length > 0 && (
+                  <div className="text-[10px] text-[#0f766e] mt-1">
+                    Lấy từ pallet đã tạo ở Quản lý Pallet
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-[11px] text-[#64748b] mb-1">Điều kiện bảo quản</label>
@@ -1800,8 +2023,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                       Chọn vị trí kệ đích cụ thể ({zoneMeta.ruleTitle} · Nhóm{' '}
                       <span className="text-[#0f766e] font-semibold">{activePutAwayAbc}</span>):
                       {(() => {
-                        const lotVal = abcResult.lotValueMap?.get(activePutAwayPallet.id);
-                        const lotPct = abcResult.lotValuePctMap?.get(activePutAwayPallet.id);
+                        const lotVal = putAwayAbcResult.lotValueMap?.get(activePutAwayPallet.id);
+                        const lotPct = putAwayAbcResult.lotValuePctMap?.get(activePutAwayPallet.id);
                         if (typeof lotVal !== 'number' || typeof lotPct !== 'number') return null;
                         return (
                           <div className="text-[11px] font-mono-tabular text-[#475569] mt-0.5">

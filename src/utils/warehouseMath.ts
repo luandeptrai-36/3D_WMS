@@ -295,7 +295,7 @@ function getAbcGroupKey(p: PalletRecord): string {
  * - Nhóm C: Remaining ~5-10% of value -> Tầng trên
  */
 export function computeAbcClassification(pallets: PalletRecord[]): AbcAnalysisResult {
-  const inStock = pallets.filter((p) => !p.dateOut && !p.staged);
+  const inStock = pallets.filter((p) => !p.dateOut && !p.staged && p.putAwayVerified !== false);
   const classMap = new Map<string, AbcClass>();
   const lotValueMap = new Map<string, number>();
   const lotValuePctMap = new Map<string, number>();
@@ -1272,7 +1272,7 @@ export function computeZoneTargetLayout(
 
   const zoneRule = WAREHOUSE_ZONES[zoneId].rule;
   const abcResult = computeAbcClassification(pallets);
-  const inStock = pallets.filter((p) => !p.dateOut && !p.staged);
+  const inStock = pallets.filter((p) => !p.dateOut && !p.staged && p.putAwayVerified !== false);
 
   const used = new Set<number>();
   const runningPallets: PalletRecord[] = [];
@@ -1595,8 +1595,13 @@ export function suggestEmptyPutAwaySlotForPallet(
     }
   }
 
+  const evalPallets =
+    targetPallet.putAwayVerified === false
+      ? pallets.map((p) => (p.id === palletId ? { ...p, putAwayVerified: true } : p))
+      : pallets;
+
   const targetMap = computeZoneTargetLayout(
-    pallets,
+    evalPallets,
     layout,
     zoneId,
     locked.size > 0 ? locked : undefined
@@ -1606,7 +1611,7 @@ export function suggestEmptyPutAwaySlotForPallet(
     return reserved;
   }
 
-  const abcResult = computeAbcClassification(pallets);
+  const abcResult = computeAbcClassification(evalPallets);
   const effAbc: AbcClass = abcResult.classMap.get(palletId) || 'B';
   const zoneRule = WAREHOUSE_ZONES[zoneId].rule;
   const effStorage: StorageType =

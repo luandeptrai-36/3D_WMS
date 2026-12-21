@@ -902,9 +902,16 @@ export default function App() {
 
       if (cmd.kind === 'inbound' && cmd.source === 'putaway' && activeTabRef.current === 'warehouse') {
         const destLabel = slotToLabel(cmd.toSlot);
-        const remainingPending = currentPallets.filter(
-          (p) => p.id !== cmd.palletId && !palletStatus(p).out && p.putAwayVerified === false
-        );
+        const currentAsns = zonesRef.current[zoneId].asns;
+        const asnStageByCode = new Map(currentAsns.map((a) => [a.asnCode, a.stage]));
+        const remainingPending = currentPallets.filter((p) => {
+          if (p.id === cmd.palletId || palletStatus(p).out || p.staged || p.putAwayVerified !== false) {
+            return false;
+          }
+          if (!p.asnCode) return false;
+          const st = asnStageByCode.get(p.asnCode);
+          return !st || st === 'putaway_ready' || st === 'completed';
+        });
         const nextPending = remainingPending[0] || null;
         const returnText = nextPending
           ? `Đã đưa ${cmd.palletCode} lên kệ ${destLabel}. Tiếp theo: ${nextPending.lpnCode || nextPending.code}`
@@ -1324,7 +1331,9 @@ export default function App() {
   }, [moveQueue, pallets, zoneId, zoneMeta.rule, slotAssignments, layout, enqueueMove]);
 
   const handleClearRacks3D = useCallback(() => {
-    const inStockCountBefore = pallets.filter((p) => !palletStatus(p).out).length;
+    const inStockCountBefore = pallets.filter(
+      (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
+    ).length;
     setMoveQueue([]);
     setSelectedPalletId(null);
     setHighlightedSlot(null);
@@ -1351,9 +1360,28 @@ export default function App() {
     options?: { redirectToWms?: boolean }
   ) => {
     const currentPallets = zonesRef.current[zoneId].pallets;
+    const allPendingPutAway =
+      newPallets.length > 0 && newPallets.every((p) => p.putAwayVerified === false);
     let finalNew: PalletRecord[];
 
-    if (AUTO_SYNC_ZONE_LAYOUT) {
+    if (allPendingPutAway) {
+      const maxCreatedAtMs = currentPallets.reduce(
+        (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
+        0
+      );
+      const prepared = newPallets.map((np, idx) => ({
+        ...np,
+        slotIndex: undefined,
+        slotLocked: false,
+        putAwayVerified: false,
+        createdAtMs:
+          typeof np.createdAtMs === 'number'
+            ? np.createdAtMs
+            : Math.max(Date.now(), maxCreatedAtMs + 1) + idx,
+      }));
+      finalNew = prepared;
+      setPallets((prev) => [...prev, ...prepared]);
+    } else if (AUTO_SYNC_ZONE_LAYOUT) {
       const maxCreatedAtMs = currentPallets.reduce(
         (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
         0
@@ -1390,7 +1418,7 @@ export default function App() {
     }
 
     const inboundCommands: Omit<PalletMoveCommand, 'id'>[] = [];
-    if (animateInbound) {
+    if (animateInbound && !allPendingPutAway) {
       finalNew.forEach((np) => {
         if (palletStatus(np).out) return;
         if (typeof np.slotIndex === 'number') {
@@ -1406,7 +1434,7 @@ export default function App() {
       });
     }
 
-    if (animateInbound && inboundCommands.length > 0) {
+    if (animateInbound && !allPendingPutAway && inboundCommands.length > 0) {
       inboundCommands.forEach((cmd) => enqueueMove(cmd));
       if (!options?.redirectToWms) {
         setActiveTab('warehouse');
@@ -1430,6 +1458,22 @@ export default function App() {
 
   const handleDeletePallet = (id: string) => {
     setPallets((prev) => prev.filter((p) => p.id !== id));
+    setAsns((prev) =>
+      prev.map((a) =>
+        a.createdPalletIds.includes(id) || a.putAwayDoneIds.includes(id)
+          ? {
+              ...a,
+              createdPalletIds: a.createdPalletIds.filter((pid) => pid !== id),
+              putAwayDoneIds: a.putAwayDoneIds.filter((pid) => pid !== id),
+            }
+          : a
+      )
+    );
+    setLastCreatedPalletBatch((prev) => {
+      if (!prev || !prev.ids.includes(id)) return prev;
+      const nextIds = prev.ids.filter((pid) => pid !== id);
+      return nextIds.length > 0 ? { ...prev, ids: nextIds } : null;
+    });
     if (selectedPalletId === id) {
       setSelectedPalletId(null);
       setHighlightedSlot(null);
@@ -1498,16 +1542,46 @@ export default function App() {
   // SOP-WMS-01 Workflow Handlers
   const handleAddAsn = (asn: AsnRecord) => {
     setAsns((prev) => [asn, ...prev]);
+    if (asn.createdPalletIds.length > 0) {
+      const linkedSet = new Set(asn.createdPalletIds);
+      setPallets((prev) =>
+        prev.map((p) => (linkedSet.has(p.id) ? { ...p, asnCode: asn.asnCode } : p))
+      );
+      setLastCreatedPalletBatch((prev) =>
+        prev && prev.ids.some((id) => linkedSet.has(id)) ? null : prev
+      );
+    }
   };
 
   const handleUpdateAsn = (updated: AsnRecord) => {
     setAsns((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
   };
 
-  const handleFinalizeAsnToPallets = (updatedAsn: AsnRecord, createdPallets: PalletRecord[]) => {
+  const handleFinalizeAsnToPallets = (
+    updatedAsn: AsnRecord,
+    createdPallets: PalletRecord[],
+    updatedPallets?: PalletRecord[]
+  ) => {
     const currentPallets = zonesRef.current[zoneId].pallets;
+    setAsns((prev) => prev.map((a) => (a.id === updatedAsn.id ? updatedAsn : a)));
+
+    const updateMap = new Map((updatedPallets || []).map((p) => [p.id, p]));
+    const allStaging =
+      createdPallets.every((p) => p.putAwayVerified === false) &&
+      (updatedPallets || []).every((p) => p.putAwayVerified === false);
+
+    if (allStaging) {
+      const nextPallets = [
+        ...currentPallets.map((p) => updateMap.get(p.id) || p),
+        ...createdPallets,
+      ];
+      setPallets(nextPallets);
+      return;
+    }
+
+    const mergedBase = currentPallets.map((p) => updateMap.get(p.id) || p);
     const { pallets: assignedPallets, warning: batchWarning } = assignBatchPutAwaySlots(
-      currentPallets,
+      mergedBase,
       createdPallets,
       layout,
       zoneId,
@@ -1518,14 +1592,13 @@ export default function App() {
       setArrangeNotice(batchWarning);
       window.setTimeout(() => setArrangeNotice(null), 6500);
     }
-    setAsns((prev) => prev.map((a) => (a.id === updatedAsn.id ? updatedAsn : a)));
     if (AUTO_SYNC_ZONE_LAYOUT) {
       syncZoneLayout(zoneId, {
-        basePallets: [...currentPallets, ...assignedPallets],
-        countOnlyIds: new Set(currentPallets.map((p) => p.id)),
+        basePallets: [...mergedBase, ...assignedPallets],
+        countOnlyIds: new Set(mergedBase.map((p) => p.id)),
       });
     } else {
-      setPallets((prev) => [...prev, ...assignedPallets]);
+      setPallets([...mergedBase, ...assignedPallets]);
     }
   };
 
@@ -1917,7 +1990,9 @@ export default function App() {
   };
 
   // Calculations for bottom KPI & Fill Bar
-  const inStockCount = pallets.filter((p) => !palletStatus(p).out && !p.staged).length;
+  const inStockCount = pallets.filter(
+    (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
+  ).length;
   const capacity = layout.total;
   const fillRatio = capacity > 0 ? (inStockCount / capacity) * 100 : 0;
   const totalCapWeight = capacity * params.wgtPerPallet;
@@ -2027,7 +2102,9 @@ export default function App() {
           {ZONE_ORDER.map((zId) => {
             const meta = WAREHOUSE_ZONES[zId];
             const active = zoneId === zId;
-            const zCount = zones[zId].pallets.filter((p) => !p.dateOut).length;
+            const zCount = zones[zId].pallets.filter(
+              (p) => !p.dateOut && !p.staged && p.putAwayVerified !== false
+            ).length;
             return (
               <button
                 key={zId}
