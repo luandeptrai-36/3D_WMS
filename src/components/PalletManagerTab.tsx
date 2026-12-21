@@ -57,6 +57,7 @@ interface PalletManagerTabProps {
   onOpenDetail: (id: string) => void;
   onOpenImage: (src: string) => void;
   onLocateIn3D: (id: string) => void;
+  reservedByDoMap?: Map<string, string>;
 }
 
 export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
@@ -70,6 +71,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   onOpenDetail,
   onOpenImage,
   onLocateIn3D,
+  reservedByDoMap,
 }) => {
   const zoneMeta = WAREHOUSE_ZONES[zoneId];
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
@@ -101,7 +103,6 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   const [truckPlate, setTruckPlate] = useState('');
   const [company, setCompany] = useState('');
   const [cccd, setCccd] = useState('');
-  const [onlineConfirm, setOnlineConfirm] = useState('');
   const [docOther, setDocOther] = useState('');
 
   const [checkedDocs, setCheckedDocs] = useState<string[]>([]);
@@ -167,7 +168,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   };
 
   const generateNextCode = (): string => {
-    const prefix = zoneId === 'material' ? 'VL-' : zoneId === 'cold' ? 'KL-' : 'PL-';
+    const prefix = 'PL-';
     let maxNum = pallets.length;
     for (const p of pallets) {
       const m = p.code.match(/(\d+)$/);
@@ -220,7 +221,6 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     setTruckPlate('');
     setCompany('');
     setCccd('');
-    setOnlineConfirm('');
     setDocOther('');
     setCheckedDocs([]);
     setDocFiles({});
@@ -299,7 +299,6 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     setTruckPlate(p.truckPlate || '');
     setCompany(p.company || '');
     setCccd(p.cccd || '');
-    setOnlineConfirm(p.onlineConfirm || '');
     setDocOther(p.docOther || '');
     setCheckedDocs(p.docTypes ? [...p.docTypes] : []);
     setDocFiles(p.docFiles ? JSON.parse(JSON.stringify(p.docFiles)) : {});
@@ -346,7 +345,6 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       truckPlate: truckPlate.trim(),
       company: company.trim(),
       cccd: cccd.trim(),
-      onlineConfirm: onlineConfirm.trim(),
       docTypes: [...checkedDocs],
       docFiles: JSON.parse(JSON.stringify(docFiles)),
       docOther: docOther.trim(),
@@ -906,7 +904,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             Thông tin giao nhận &amp; Giấy tờ đính kèm
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3.5">
             <div>
               <label className="block text-[11px] text-[#64748b] mb-1">Người nhận</label>
               <input
@@ -955,16 +953,6 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                 onChange={(e) => setCccd(e.target.value)}
                 placeholder="12 số"
                 className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-[#64748b] mb-1">Giấy xác nhận online</label>
-              <input
-                type="text"
-                value={onlineConfirm}
-                onChange={(e) => setOnlineConfirm(e.target.value)}
-                placeholder="Mã / Link xác nhận"
-                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
               />
             </div>
           </div>
@@ -1149,14 +1137,20 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             <tbody className="divide-y divide-[#e2e8f0]">
               {filteredList.map((p) => {
                 const st = palletStatus(p);
+                const reservedDo = reservedByDoMap?.get(p.id);
 
                 return (
                   <tr key={p.id} className="hover:bg-[#0f766e]/[0.04]">
                     <td className="py-2.5 px-3 font-mono-tabular whitespace-nowrap">
-                      <div className="font-semibold text-[#0f172a]">
-                        {p.code}
+                      <div className="font-semibold text-[#0f172a] flex items-center flex-wrap gap-1.5">
+                        <span>{p.code}</span>
                         {p.batchIndex && (
-                          <span className="text-[#0f766e] ml-1.5">({p.batchIndex})</span>
+                          <span className="text-[#0f766e]">({p.batchIndex})</span>
+                        )}
+                        {reservedDo && (
+                          <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-[#fffbeb] text-[#b45309] border border-[#fde68a]">
+                            Giữ cho {reservedDo}
+                          </span>
                         )}
                       </div>
                       {p.lpnCode && (

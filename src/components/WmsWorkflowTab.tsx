@@ -62,6 +62,7 @@ export interface RecentPalletBatch {
 interface PalletProductOption {
   key: string;
   representative: PalletRecord;
+  palletCodes: string[];
   palletCount: number;
   totalQty: number;
   maxCreatedAtMs: number;
@@ -238,9 +239,13 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
           isRecent = true;
         }
       });
+      const palletCodes = Array.from(
+        new Set(items.map((item) => item.parentBatch || item.code).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       options.push({
         key,
         representative,
+        palletCodes,
         palletCount: items.length,
         totalQty,
         maxCreatedAtMs,
@@ -260,10 +265,13 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const idSet = new Set(recentPalletBatch.ids);
     const matched = pallets.filter((p) => idSet.has(p.id));
     if (matched.length === 0) return null;
+    const codes = Array.from(
+      new Set(matched.map((p) => p.parentBatch || p.code).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     return {
       count: matched.length,
       itemName: matched[0].name,
-      sku: matched[0].skuCode || recentPalletBatch.skuCode || '—',
+      codes,
     };
   }, [pallets, recentPalletBatch]);
 
@@ -544,7 +552,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
 
     const today = todayISO();
     const created: PalletRecord[] = [];
-    const codePrefix = zoneId === 'material' ? 'VL' : zoneId === 'cold' ? 'KL' : 'PL';
+    const codePrefix = 'PL';
     const asnTail = asn.asnCode
       .slice(-4)
       .replace(/-+/g, '-')
@@ -997,10 +1005,18 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
               <div className="flex items-center gap-2 text-xs text-[#065f46] font-medium">
                 <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
                 <span>
-                  Vừa tạo <strong>{recentBannerInfo.count}</strong> pallet{' '}
-                  <strong>{recentBannerInfo.itemName}</strong> (SKU{' '}
-                  <span className="font-mono-tabular">{recentBannerInfo.sku}</span>) ở Quản lý
-                  Pallet. Hãy chọn/điền thông tin để chạy quy trình WMS.
+                  Vừa tạo <strong>{recentBannerInfo.count}</strong> pallet:{' '}
+                  <span className="font-mono-tabular">
+                    {recentBannerInfo.codes.length === 0
+                      ? '—'
+                      : recentBannerInfo.codes.length === 1
+                      ? recentBannerInfo.codes[0]
+                      : recentBannerInfo.codes.length === 2
+                      ? `${recentBannerInfo.codes[0]}, ${recentBannerInfo.codes[1]}`
+                      : `${recentBannerInfo.codes[0]} → ${recentBannerInfo.codes[recentBannerInfo.codes.length - 1]}`}
+                  </span>{' '}
+                  - <strong>{recentBannerInfo.itemName}</strong> ở Quản lý Pallet. Hãy chọn/điền
+                  thông tin để chạy quy trình WMS.
                 </span>
               </div>
               {onClearRecentPalletBatch && (
@@ -1033,14 +1049,23 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                 className="w-full bg-white border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
               >
                 <option value="">-- Nhập sản phẩm mới --</option>
-                {palletProductOptions.map((opt) => (
-                  <option key={opt.key} value={opt.key}>
-                    {opt.representative.name} · SKU {opt.representative.skuCode || '—'} · Lô{' '}
-                    {opt.representative.lotNumber || '—'} · {opt.palletCount} pallet (
-                    {opt.totalQty.toLocaleString('vi-VN')} {opt.representative.unit || 'thùng'})
-                    {opt.isRecent ? ' · Mới tạo' : ''}
-                  </option>
-                ))}
+                {palletProductOptions.map((opt) => {
+                  const codes = opt.palletCodes;
+                  const codeLabel =
+                    codes.length === 0
+                      ? '—'
+                      : codes.length === 1
+                      ? codes[0]
+                      : codes.length === 2
+                      ? `${codes[0]}, ${codes[1]}`
+                      : `${codes[0]} → ${codes[codes.length - 1]}`;
+                  return (
+                    <option key={opt.key} value={opt.key}>
+                      {codeLabel} - {opt.representative.name}
+                      {opt.isRecent ? ' · Mới tạo' : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 

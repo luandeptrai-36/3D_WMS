@@ -207,6 +207,60 @@ export interface IoRecord {
   photos: UploadedFileItem[];
 }
 
+export type OutboundOrderStatus =
+  | 'draft'
+  | 'allocated'
+  | 'picking'
+  | 'packed'
+  | 'shipped'
+  | 'cancelled';
+
+export interface OutboundRequestedItem {
+  skuKey: string;
+  skuCode?: string;
+  name: string;
+  qtyRequested: number;
+  unit: string;
+}
+
+export interface OutboundPackItem {
+  palletId: string;
+  lpnVerified: boolean;
+  actualQty: number;
+  actualWeight: number;
+  condition: 'ok' | 'damaged';
+  note?: string;
+  photos?: UploadedFileItem[];
+}
+
+export interface OutboundOrder {
+  id: string;
+  doCode: string;
+  customer: string;
+  receiverNote: string;
+  dock: string;
+  plannedTime: string;
+  requestedItems: OutboundRequestedItem[];
+  status: OutboundOrderStatus;
+  allocatedPalletIds: string[];
+  pickedPalletIds: string[];
+  packedPalletIds: string[];
+  packDetails?: Record<string, OutboundPackItem>;
+  strategy: 'FIFO' | 'LIFO' | 'FEFO';
+  zoneId: WarehouseZoneId;
+  createdAt: string;
+  contType?: string;
+  truck?: string;
+  container?: string;
+  seal?: string;
+  driver?: string;
+  cccd?: string;
+  signature?: string | null;
+  photos?: UploadedFileItem[];
+  ioRecordId?: string;
+  note: string;
+}
+
 export type InteractionMode = 'select' | 'drag' | 'simulate';
 export type CameraPreset = 'overview' | 'top' | 'aisle' | 'dock';
 export type ColorViewMode = 'level' | 'lotStatus' | 'abc';
@@ -214,7 +268,8 @@ export type ColorViewMode = 'level' | 'lotStatus' | 'abc';
 export interface PalletMoveCommand {
   id: string;
   kind: 'relocate' | 'inbound' | 'outbound';
-  source?: 'putaway';
+  source?: 'putaway' | 'outbound_pick';
+  orderId?: string;
   palletId: string;
   palletCode: string;
   palletName: string;

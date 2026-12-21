@@ -4,6 +4,7 @@ import {
   CycleCountTask,
   IoRecord,
   MovementLogEntry,
+  OutboundOrder,
   PalletMoveCommand,
   PalletRecord,
   StorageType,
@@ -38,10 +39,11 @@ import { WarehouseSidebar } from './components/WarehouseSidebar';
 import { Warehouse3DViewport } from './components/Warehouse3DViewport';
 import { PalletManagerTab } from './components/PalletManagerTab';
 import { WmsSubTab, WmsWorkflowTab } from './components/WmsWorkflowTab';
+import { OutboundSubTab, OutboundWorkflowTab } from './components/OutboundWorkflowTab';
 import { IoSignatureTab } from './components/IoSignatureTab';
 import { ImageLightboxModal, PalletDetailModal } from './components/Modals';
 
-type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'io';
+type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'outbound' | 'io';
 
 interface ZoneStore {
   params: WarehouseParams;
@@ -49,6 +51,7 @@ interface ZoneStore {
   ioRecords: IoRecord[];
   asns: AsnRecord[];
   cycleCounts: CycleCountTask[];
+  outboundOrders: OutboundOrder[];
 }
 
 const ZONE_ORDER: WarehouseZoneId[] = ['normal', 'material', 'cold'];
@@ -61,6 +64,7 @@ function createDefaultZoneStore(zoneId: WarehouseZoneId): ZoneStore {
     ioRecords: [],
     asns: createInitialAsnsForZone(zoneId),
     cycleCounts: createInitialCycleCountsForZone(zoneId),
+    outboundOrders: [],
   };
 }
 
@@ -80,9 +84,24 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
     return {
       ...store,
       pallets: createInitialPalletsForZone(zoneId),
+      outboundOrders: Array.isArray(store.outboundOrders) ? store.outboundOrders : [],
     };
   }
+  const usedCodes = new Set(
+    store.pallets.map((p) => p.code).filter((c) => c && !/^(VL|KL)-/.test(c))
+  );
+  const normalizeLegacyPalletCode = (val?: string) => {
+    if (!val || !/^(VL|KL)-/.test(val)) return val;
+    const candidate = val.replace(/^(VL|KL)-/, 'PL-');
+    if (usedCodes.has(candidate)) return val;
+    usedCodes.add(candidate);
+    return candidate;
+  };
   const normalizedPallets = store.pallets.map((p, idx) => {
+    const normalizedCode = normalizeLegacyPalletCode(p.code) || p.code;
+    const normalizedParentBatch = p.parentBatch
+      ? p.parentBatch.replace(/^(VL|KL)-/, 'PL-')
+      : p.parentBatch;
     const normalizedHistory = Array.isArray(p.movementHistory)
       ? p.movementHistory.map((mv) => ({
           ...mv,
@@ -93,14 +112,18 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
     if (typeof p.createdAtMs === 'number' && Number.isFinite(p.createdAtMs)) {
       return {
         ...p,
+        code: normalizedCode,
+        parentBatch: normalizedParentBatch,
         movementHistory: normalizedHistory,
       };
     }
     const baseMs = p.dateIn ? Date.parse(`${p.dateIn}T08:00:00`) : Date.now();
-    const codeMatch = p.code.match(/(\d+)/);
+    const codeMatch = normalizedCode.match(/(\d+)/);
     const seq = codeMatch ? parseInt(codeMatch[1], 10) : idx + 1;
     return {
       ...p,
+      code: normalizedCode,
+      parentBatch: normalizedParentBatch,
       movementHistory: normalizedHistory,
       createdAtMs: (Number.isFinite(baseMs) ? baseMs : Date.now()) + seq * 1000 + idx,
     };
@@ -115,6 +138,7 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
   const normalizedCycleCounts = Array.isArray(store.cycleCounts)
     ? store.cycleCounts.map((cc) => ({
         ...cc,
+        palletCode: cc.palletCode ? cc.palletCode.replace(/^(VL|KL)-/, 'PL-') : cc.palletCode,
         locationCode: normalizeLegacyLocLabel(cc.locationCode, zoneId),
       }))
     : createInitialCycleCountsForZone(zoneId);
@@ -123,6 +147,7 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
     pallets: normalizedPallets,
     asns: normalizedAsns,
     cycleCounts: normalizedCycleCounts,
+    outboundOrders: Array.isArray(store.outboundOrders) ? store.outboundOrders : [],
   };
 }
 
@@ -151,7 +176,12 @@ export default function App() {
   const [zoneId, setZoneId] = useState<WarehouseZoneId>('normal');
   const [activeTab, setActiveTab] = useState<ActiveTab>('warehouse');
   const [wmsSubTab, setWmsSubTab] = useState<WmsSubTab>('asn');
+  const [outboundSubTab, setOutboundSubTab] = useState<OutboundSubTab>('order');
   const [putAwayReturnNotice, setPutAwayReturnNotice] = useState<{
+    id: string;
+    text: string;
+  } | null>(null);
+  const [outboundReturnNotice, setOutboundReturnNotice] = useState<{
     id: string;
     text: string;
   } | null>(null);
@@ -180,13 +210,22 @@ export default function App() {
   zonesRef.current = zones;
   const activeTabRef = useRef<ActiveTab>(activeTab);
   activeTabRef.current = activeTab;
+  const moveQueueRef = useRef<PalletMoveCommand[]>(moveQueue);
+  moveQueueRef.current = moveQueue;
   const putAwayReturnTimerRef = useRef<number | null>(null);
+  const outboundReturnTimerRef = useRef<number | null>(null);
   const didInitSyncRef = useRef(false);
 
   useEffect(() => {
-    if (activeTab !== 'warehouse' && putAwayReturnTimerRef.current !== null) {
-      window.clearTimeout(putAwayReturnTimerRef.current);
-      putAwayReturnTimerRef.current = null;
+    if (activeTab !== 'warehouse') {
+      if (putAwayReturnTimerRef.current !== null) {
+        window.clearTimeout(putAwayReturnTimerRef.current);
+        putAwayReturnTimerRef.current = null;
+      }
+      if (outboundReturnTimerRef.current !== null) {
+        window.clearTimeout(outboundReturnTimerRef.current);
+        outboundReturnTimerRef.current = null;
+      }
     }
   }, [activeTab]);
 
@@ -195,6 +234,10 @@ export default function App() {
       if (putAwayReturnTimerRef.current !== null) {
         window.clearTimeout(putAwayReturnTimerRef.current);
         putAwayReturnTimerRef.current = null;
+      }
+      if (outboundReturnTimerRef.current !== null) {
+        window.clearTimeout(outboundReturnTimerRef.current);
+        outboundReturnTimerRef.current = null;
       }
     };
   }, []);
@@ -214,6 +257,7 @@ export default function App() {
   const ioRecords = currentZone.ioRecords;
   const asns = currentZone.asns;
   const cycleCounts = currentZone.cycleCounts;
+  const outboundOrders = currentZone.outboundOrders;
 
   const updateCurrentZone = useCallback(
     (updater: (prev: ZoneStore) => ZoneStore) => {
@@ -272,12 +316,28 @@ export default function App() {
     [updateCurrentZone]
   );
 
+  const setOutboundOrders = useCallback(
+    (updater: OutboundOrder[] | ((prev: OutboundOrder[]) => OutboundOrder[])) => {
+      updateCurrentZone((z) => ({
+        ...z,
+        outboundOrders:
+          typeof updater === 'function' ? updater(z.outboundOrders) : updater,
+      }));
+    },
+    [updateCurrentZone]
+  );
+
   const handleSwitchZone = (nextZone: WarehouseZoneId) => {
     if (putAwayReturnTimerRef.current !== null) {
       window.clearTimeout(putAwayReturnTimerRef.current);
       putAwayReturnTimerRef.current = null;
     }
+    if (outboundReturnTimerRef.current !== null) {
+      window.clearTimeout(outboundReturnTimerRef.current);
+      outboundReturnTimerRef.current = null;
+    }
     setPutAwayReturnNotice(null);
+    setOutboundReturnNotice(null);
     setLastCreatedPalletBatch(null);
     setZoneId(nextZone);
     setHighlightedSlot(null);
@@ -293,9 +353,25 @@ export default function App() {
     setPutAwayReturnNotice(null);
   }, []);
 
+  const clearOutboundReturnNotice = useCallback(() => {
+    setOutboundReturnNotice(null);
+  }, []);
+
   const clearLastCreatedPalletBatch = useCallback(() => {
     setLastCreatedPalletBatch(null);
   }, []);
+
+  const reservedPalletDoMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ord of outboundOrders) {
+      if (ord.status === 'allocated' || ord.status === 'picking' || ord.status === 'packed') {
+        for (const pid of ord.allocatedPalletIds) {
+          if (!map.has(pid)) map.set(pid, ord.doCode);
+        }
+      }
+    }
+    return map;
+  }, [outboundOrders]);
 
   const layout = useMemo(() => computeLayout(params), [params]);
 
@@ -467,6 +543,8 @@ export default function App() {
 
   const handleCompleteMove = useCallback(
     (cmd: PalletMoveCommand) => {
+      const remainingQueue = moveQueueRef.current.filter((item) => item.id !== cmd.id);
+      moveQueueRef.current = remainingQueue;
       setMoveQueue((prev) => prev.filter((item) => item.id !== cmd.id));
       const nowStr = nowLocalISO().replace('T', ' ');
 
@@ -487,7 +565,10 @@ export default function App() {
           fromLoc: slotToLabel(cmd.fromSlot),
           toLoc: 'Xe tải xuất kho (3D)',
           actor: 'Xe nâng 3D & Xe tải',
-          note: 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
+          note:
+            cmd.source === 'outbound_pick' && cmd.orderId
+              ? 'Xe nâng 3D lấy hàng ra cửa xuất theo lệnh xuất kho'
+              : 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
         };
         const afterOut = currentPallets.map((p) =>
           p.id === cmd.palletId
@@ -499,7 +580,75 @@ export default function App() {
               }
             : p
         );
+
+        let updatedTargetOrder: OutboundOrder | undefined;
+        if (cmd.source === 'outbound_pick' && cmd.orderId) {
+          const prevOrders = zonesRef.current[zoneId].outboundOrders;
+          const nextOrders = prevOrders.map((ord) => {
+            if (ord.id !== cmd.orderId) return ord;
+            const nextPicked = ord.pickedPalletIds.includes(cmd.palletId)
+              ? ord.pickedPalletIds
+              : [...ord.pickedPalletIds, cmd.palletId];
+            const allPicked =
+              ord.allocatedPalletIds.length > 0 &&
+              ord.allocatedPalletIds.every((id) => nextPicked.includes(id));
+            const nextStatus =
+              ord.status === 'allocated' && allPicked ? ('picking' as const) : ord.status;
+            return {
+              ...ord,
+              pickedPalletIds: nextPicked,
+              status: nextStatus,
+            };
+          });
+          updatedTargetOrder = nextOrders.find((ord) => ord.id === cmd.orderId);
+          zonesRef.current = {
+            ...zonesRef.current,
+            [zoneId]: {
+              ...zonesRef.current[zoneId],
+              outboundOrders: nextOrders,
+            },
+          };
+        }
+
         syncZoneLayout(zoneId, { basePallets: afterOut });
+
+        if (
+          cmd.source === 'outbound_pick' &&
+          activeTabRef.current === 'warehouse'
+        ) {
+          const hasRemainingOutboundPick = remainingQueue.some(
+            (m) => m.kind === 'outbound' && m.source === 'outbound_pick'
+          );
+          if (!hasRemainingOutboundPick) {
+            const fromLbl = slotToLabel(cmd.fromSlot);
+            const allPicked =
+              !!updatedTargetOrder &&
+              updatedTargetOrder.allocatedPalletIds.length > 0 &&
+              updatedTargetOrder.allocatedPalletIds.every((id) =>
+                updatedTargetOrder!.pickedPalletIds.includes(id)
+              );
+            const remainingCount = updatedTargetOrder
+              ? updatedTargetOrder.allocatedPalletIds.filter(
+                  (id) => !updatedTargetOrder!.pickedPalletIds.includes(id)
+                ).length
+              : 0;
+            const returnText = updatedTargetOrder
+              ? allPicked
+                ? `Xe nâng 3D đã lấy xong toàn bộ pallet của lệnh ${updatedTargetOrder.doCode}. Đã sẵn sàng sang bước Kiểm & đóng gói.`
+                : `Đã lấy ${cmd.palletCode} từ ${fromLbl} ra cửa xuất (${updatedTargetOrder.doCode}, còn ${remainingCount} pallet).`
+              : `Đã lấy ${cmd.palletCode} từ ${fromLbl} ra cửa xuất.`;
+            if (outboundReturnTimerRef.current !== null) {
+              window.clearTimeout(outboundReturnTimerRef.current);
+            }
+            outboundReturnTimerRef.current = window.setTimeout(() => {
+              outboundReturnTimerRef.current = null;
+              if (activeTabRef.current !== 'warehouse') return;
+              setOutboundReturnNotice({ id: cmd.id, text: returnText });
+              setOutboundSubTab('picking');
+              setActiveTab('outbound');
+            }, 800);
+          }
+        }
         return;
       }
 
@@ -819,7 +968,7 @@ export default function App() {
     expDateObj.setMonth(expDateObj.getMonth() + tpl.expiryMonths);
     const expiryIso = expDateObj.toISOString().slice(0, 10);
 
-    const codePrefix = zoneId === 'material' ? 'VL' : zoneId === 'cold' ? 'KL' : 'PL';
+    const codePrefix = 'PL';
     let maxNum = 0;
     let maxCreatedAtMs = 0;
     for (const p of pallets) {
@@ -1305,6 +1454,125 @@ export default function App() {
     }
   };
 
+  // Outbound Workflow Handlers (Quy trình xuất)
+  const handleAddOutboundOrder = (order: OutboundOrder) => {
+    setOutboundOrders((prev) => [order, ...prev]);
+  };
+
+  const handleUpdateOutboundOrder = (updated: OutboundOrder) => {
+    setOutboundOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+  };
+
+  const handleDispatchOutboundPick = (orderId: string, palletIds: string[]) => {
+    if (palletIds.length === 0) return;
+    const currentPallets = zonesRef.current[zoneId].pallets;
+    const currentAssigns = resolveSlotAssignments(currentPallets, layout.total);
+    const busyIds = new Set(
+      moveQueueRef.current
+        .filter((m) => m.kind === 'outbound' || m.kind === 'inbound')
+        .map((m) => m.palletId)
+    );
+
+    const cmds: Omit<PalletMoveCommand, 'id'>[] = [];
+    for (const pid of palletIds) {
+      if (busyIds.has(pid)) continue;
+      const pal = currentPallets.find((p) => p.id === pid);
+      if (!pal || palletStatus(pal).out) continue;
+      const sIdx = currentAssigns.get(pid);
+      if (typeof sIdx !== 'number') continue;
+      cmds.push({
+        kind: 'outbound',
+        source: 'outbound_pick',
+        orderId,
+        palletId: pal.id,
+        palletCode: pal.code,
+        palletName: pal.name,
+        fromSlot: sIdx,
+        toSlot: null,
+      });
+    }
+
+    if (cmds.length === 0) {
+      setArrangeNoticeIsWarning(true);
+      setArrangeNotice('Không tìm thấy pallet đang trên kệ để điều xe nâng lấy hàng.');
+      window.setTimeout(() => setArrangeNotice(null), 4000);
+      return;
+    }
+
+    cmds.forEach((cmd) => enqueueMove(cmd));
+    const first = cmds[0];
+    if (first.fromSlot !== null && layout.total > 0) {
+      const { row, col, lvl } = slotIndexToRCL(first.fromSlot, layout);
+      setSelectedPalletId(first.palletId);
+      setHighlightedSlot(first.fromSlot);
+      setHighlightedLabel(`${first.palletCode} · ${locLabel(row, col, lvl, zoneId)}`);
+    }
+    setActiveTab('warehouse');
+  };
+
+  const handleShipOutboundOrder = (shippedOrder: OutboundOrder, ioRecord: IoRecord) => {
+    const zStore = zonesRef.current[zoneId];
+    const nextOrders = zStore.outboundOrders.map((o) =>
+      o.id === shippedOrder.id ? shippedOrder : o
+    );
+    const nextIo = [...zStore.ioRecords, ioRecord];
+
+    const shippedSet = new Set(
+      shippedOrder.packedPalletIds.length > 0
+        ? shippedOrder.packedPalletIds
+        : shippedOrder.allocatedPalletIds
+    );
+    const currentAssigns = resolveSlotAssignments(zStore.pallets, layout.total);
+    const outDate = ioRecord.time ? ioRecord.time.slice(0, 10) : todayISO();
+    const nowStr = nowLocalISO().replace('T', ' ');
+
+    let needPalletSync = false;
+    const afterOut = zStore.pallets.map((p) => {
+      if (!shippedSet.has(p.id) || palletStatus(p).out) return p;
+      needPalletSync = true;
+      const sIdx = currentAssigns.get(p.id);
+      const fromLoc =
+        typeof sIdx === 'number' && layout.total > 0
+          ? (() => {
+              const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
+              return locLabel(row, col, lvl, zoneId);
+            })()
+          : 'Kệ kho';
+      return {
+        ...p,
+        dateOut: outDate,
+        slotLocked: false,
+        movementHistory: [
+          ...(p.movementHistory || []),
+          {
+            id: `mv_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            time: nowStr,
+            action: 'OUTBOUND' as const,
+            fromLoc,
+            toLoc: `Xe ${ioRecord.truck || ioRecord.cont || 'Giao hàng'} (${shippedOrder.doCode})`,
+            actor: ioRecord.person || 'Thủ kho',
+            note: `Xuất kho theo lệnh ${shippedOrder.doCode} (${zoneMeta.rule})`,
+          },
+        ],
+      };
+    });
+
+    zonesRef.current = {
+      ...zonesRef.current,
+      [zoneId]: {
+        ...zStore,
+        outboundOrders: nextOrders,
+        ioRecords: nextIo,
+      },
+    };
+
+    if (needPalletSync) {
+      syncZoneLayout(zoneId, { basePallets: afterOut });
+    } else {
+      setZones(zonesRef.current);
+    }
+  };
+
   const handleLocateIn3D = (palletId: string) => {
     const sIdx = slotAssignments.get(palletId);
     const pal = pallets.find((p) => p.id === palletId);
@@ -1384,7 +1652,18 @@ export default function App() {
                 : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
             }`}
           >
-            Quy trình WMS
+            Quy trình nhập
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('outbound')}
+            className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'outbound'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            Quy trình xuất
           </button>
           <button
             type="button"
@@ -1618,6 +1897,7 @@ export default function App() {
           onOpenDetail={(id) => setDetailPalletId(id)}
           onOpenImage={(src) => setLightboxSrc(src)}
           onLocateIn3D={handleLocateIn3D}
+          reservedByDoMap={reservedPalletDoMap}
         />
       )}
 
@@ -1645,6 +1925,27 @@ export default function App() {
           onOpenImage={(src) => setLightboxSrc(src)}
           onLocateIn3D={handleLocateIn3D}
           onEnqueueMove={enqueueMove}
+        />
+      )}
+
+      {activeTab === 'outbound' && (
+        <OutboundWorkflowTab
+          zoneId={zoneId}
+          pallets={pallets}
+          outboundOrders={outboundOrders}
+          ioRecords={ioRecords}
+          layout={layout}
+          slotAssignments={slotAssignments}
+          subTab={outboundSubTab}
+          onSubTabChange={setOutboundSubTab}
+          outboundReturnNotice={outboundReturnNotice}
+          onClearOutboundReturnNotice={clearOutboundReturnNotice}
+          onAddOutboundOrder={handleAddOutboundOrder}
+          onUpdateOutboundOrder={handleUpdateOutboundOrder}
+          onShipOutboundOrder={handleShipOutboundOrder}
+          onDispatchOutboundPick={handleDispatchOutboundPick}
+          onLocateIn3D={handleLocateIn3D}
+          onOpenImage={(src) => setLightboxSrc(src)}
         />
       )}
 
