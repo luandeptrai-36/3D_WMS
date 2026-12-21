@@ -413,20 +413,46 @@ export default function App() {
     ): { pallets: PalletRecord[]; movedCount: number } => {
       if (targetLayout.total <= 0) return { pallets: prevPallets, movedCount: 0 };
 
-      const cleared = prevPallets.map((p) => {
-        if (preserveLockIds?.has(p.id)) return p;
-        return p.slotLocked ? { ...p, slotLocked: false } : p;
-      });
-
       const lockedSlots = new Map<string, number>();
+      const usedLockedSlots = new Set<number>();
+
       if (preserveLockIds && preserveLockIds.size > 0) {
-        for (const p of cleared) {
-          if (!preserveLockIds.has(p.id) || p.dateOut || p.putAwayVerified === false) continue;
-          if (typeof p.slotIndex === 'number' && p.slotIndex >= 0 && p.slotIndex < targetLayout.total) {
+        for (const p of prevPallets) {
+          if (!preserveLockIds.has(p.id) || p.dateOut || p.staged || p.putAwayVerified === false) {
+            continue;
+          }
+          if (
+            typeof p.slotIndex === 'number' &&
+            Number.isInteger(p.slotIndex) &&
+            p.slotIndex >= 0 &&
+            p.slotIndex < targetLayout.total &&
+            !usedLockedSlots.has(p.slotIndex)
+          ) {
             lockedSlots.set(p.id, p.slotIndex);
+            usedLockedSlots.add(p.slotIndex);
           }
         }
       }
+
+      for (const p of prevPallets) {
+        if (lockedSlots.has(p.id)) continue;
+        if (p.slotLocked !== true || p.dateOut || p.staged || p.putAwayVerified === false) continue;
+        if (
+          typeof p.slotIndex === 'number' &&
+          Number.isInteger(p.slotIndex) &&
+          p.slotIndex >= 0 &&
+          p.slotIndex < targetLayout.total &&
+          !usedLockedSlots.has(p.slotIndex)
+        ) {
+          lockedSlots.set(p.id, p.slotIndex);
+          usedLockedSlots.add(p.slotIndex);
+        }
+      }
+
+      const cleared = prevPallets.map((p) => {
+        if (lockedSlots.has(p.id)) return p;
+        return p.slotLocked ? { ...p, slotLocked: false } : p;
+      });
 
       const abcInfo = computeAbcClassification(cleared);
       const targetMap = computeZoneTargetLayout(
@@ -1628,7 +1654,7 @@ export default function App() {
         ? {
             ...p,
             slotIndex: targetSlot,
-            slotLocked: lockSlot ? true : false,
+            slotLocked: true,
             putAwayVerified: true,
             movementHistory: [
               ...(p.movementHistory || []),
@@ -1642,8 +1668,8 @@ export default function App() {
                 note: lockSlot
                   ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (Khác gợi ý · tạm khóa)`
                   : zoneMeta.rule === 'LIFO'
-                  ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (LIFO · nặng dưới nhẹ trên)`
-                  : `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} · tầng ABC)`,
+                  ? `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (LIFO · nặng dưới nhẹ trên · đã cố định ô)`
+                  : `Quét 2 lớp LPN ${p.lpnCode || p.code} & Ô kệ ${targetLabel} (${zoneMeta.rule} · tầng ABC · đã cố định ô)`,
               },
             ],
           }
@@ -1653,7 +1679,7 @@ export default function App() {
     if (AUTO_SYNC_ZONE_LAYOUT) {
       syncZoneLayout(zoneId, {
         basePallets: updatedPallets,
-        preserveLockIds: lockSlot ? new Set([palletId]) : undefined,
+        preserveLockIds: new Set([palletId]),
         countOnlyIds: existingIds,
       });
     } else {
