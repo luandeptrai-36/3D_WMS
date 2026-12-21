@@ -168,6 +168,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   const [showRacks, setShowRacks] = useState(true);
   const [rackOpacity, setRackOpacity] = useState<number>(loadInitialRackOpacity);
   const [simPlaying, setSimPlaying] = useState(false);
+  const [simPaused, setSimPaused] = useState(false);
   const [simSpeed, setSimSpeed] = useState<1 | 2 | 4>(1);
   const [dockCollapsed, setDockCollapsed] = useState(true);
   const [dockHidden, setDockHidden] = useState(false);
@@ -237,6 +238,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     showRacks,
     rackOpacity,
     simPlaying,
+    simPaused,
     simSpeed,
     dragLevelOffset,
     colorViewMode,
@@ -256,6 +258,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     showRacks,
     rackOpacity,
     simPlaying,
+    simPaused,
     simSpeed,
     dragLevelOffset,
     colorViewMode,
@@ -2118,6 +2121,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         slotAssignments: assigns,
         layout: l,
         simPlaying: isSimPlaying,
+        simPaused: isSimPaused,
         simSpeed: speedMult,
       } = stateRef.current;
 
@@ -2145,7 +2149,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       }
 
       // 3. Auto Simulation Queue Feeder
-      if (isSimPlaying && !activeAnim && moveQueueRef.current.length === 0) {
+      if (!isSimPaused && isSimPlaying && !activeAnim && moveQueueRef.current.length === 0) {
         simCooldown -= dt * speedMult;
         if (simCooldown <= 0) {
           enqueueRandomSimulationStep();
@@ -2155,12 +2159,12 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       }
 
       // 4. Start Queued Forklift Animation
-      if (!activeAnim && moveQueueRef.current.length > 0) {
+      if (!isSimPaused && !activeAnim && moveQueueRef.current.length > 0) {
         startNextQueuedAnimation();
       }
 
       // 5. Advance Cargo Truck + Forklift & Pallet Kinematics
-      if (activeAnim) {
+      if (activeAnim && !isSimPaused) {
         needsAnotherFrame = true;
         const wp = activeAnim.waypoints[activeAnim.segIndex];
         const stepFork = wp.actorFork ?? activeAnim.fork;
@@ -2444,15 +2448,24 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
   }, [focusSlotRequest]);
 
   useEffect(() => {
+    setSimPaused(false);
     engineRef.current?.resetAnimations();
   }, [zoneId]);
 
-  // Trigger continuous loop when simulation or queue starts
+  const prevQueueLenRef = useRef(moveQueue.length);
   useEffect(() => {
-    if (simPlaying || moveQueue.length > 0) {
+    if (moveQueue.length > prevQueueLenRef.current) {
+      setSimPaused(false);
+    }
+    prevQueueLenRef.current = moveQueue.length;
+  }, [moveQueue.length]);
+
+  // Trigger continuous loop when simulation or queue starts, or when resuming from pause
+  useEffect(() => {
+    if (!simPaused && (simPlaying || moveQueue.length > 0)) {
       engineRef.current?.requestRender();
     }
-  }, [simPlaying, moveQueue.length]);
+  }, [simPlaying, simPaused, moveQueue.length]);
 
   const selectedPallet = selectedPalletId
     ? pallets.find((p) => p.id === selectedPalletId) || null
@@ -2467,6 +2480,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       : null;
 
   const triggerDemoRelocate = () => {
+    setSimPaused(false);
+    engineRef.current?.requestRender();
     const inStock = pallets.filter((p) => !palletStatus(p).out);
     if (inStock.length === 0 || layout.total <= 1) return;
     const target = selectedPallet && !palletStatus(selectedPallet).out ? selectedPallet : inStock[0];
@@ -2512,6 +2527,11 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           <div className="pointer-events-auto bg-white/95 border border-[#0f766e] rounded-lg shadow-sm px-3 py-2 text-xs text-[#0f172a] flex items-center gap-2">
             <Truck className="w-4 h-4 text-[#0f766e] shrink-0" />
             <span className="font-mono-tabular font-medium truncate">{activeMotionLabel}</span>
+            {simPaused && (
+              <span className="text-[10px] font-semibold text-[#b45309] shrink-0">
+                (Đã tạm dừng)
+              </span>
+            )}
           </div>
         )}
 
@@ -2785,6 +2805,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   onClick={() => {
                     setInteractionMode('select');
                     setSimPlaying(false);
+                    setSimPaused(false);
+                    engineRef.current?.requestRender();
                   }}
                   className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
                     interactionMode === 'select'
@@ -2801,6 +2823,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                     setInteractionMode('drag');
                     setPickingDestinationFor(null);
                     setSimPlaying(false);
+                    setSimPaused(false);
+                    engineRef.current?.requestRender();
                   }}
                   className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
                     interactionMode === 'drag'
@@ -2816,7 +2840,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   onClick={() => {
                     setInteractionMode('simulate');
                     setPickingDestinationFor(null);
+                    setSimPaused(false);
                     setSimPlaying(true);
+                    engineRef.current?.requestRender();
                   }}
                   className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
                     interactionMode === 'simulate'
@@ -2854,6 +2880,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   onClick={() => {
                     setInteractionMode('select');
                     setSimPlaying(false);
+                    setSimPaused(false);
+                    engineRef.current?.requestRender();
                   }}
                   className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
                     interactionMode === 'select'
@@ -2870,6 +2898,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                     setInteractionMode('drag');
                     setPickingDestinationFor(null);
                     setSimPlaying(false);
+                    setSimPaused(false);
+                    engineRef.current?.requestRender();
                   }}
                   className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
                     interactionMode === 'drag'
@@ -2885,7 +2915,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   onClick={() => {
                     setInteractionMode('simulate');
                     setPickingDestinationFor(null);
+                    setSimPaused(false);
                     setSimPlaying(true);
+                    engineRef.current?.requestRender();
                   }}
                   className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
                     interactionMode === 'simulate'
@@ -2907,7 +2939,11 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={onQuickInbound3D}
+                  onClick={() => {
+                    setSimPaused(false);
+                    engineRef.current?.requestRender();
+                    onQuickInbound3D();
+                  }}
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0284c7] hover:bg-[#0369a1] border border-[#0284c7] text-white font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                   title="Xe tải chở pallet mới tới bãi nhập và xe nâng 3D tự động nhập vào vị trí tối ưu"
                 >
@@ -2916,7 +2952,11 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onQuickOutbound3D}
+                  onClick={() => {
+                    setSimPaused(false);
+                    engineRef.current?.requestRender();
+                    onQuickOutbound3D();
+                  }}
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0f766e] hover:bg-[#0d9488] border border-[#0f766e] text-white font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                   title="Xe nâng 3D tự tới vị trí lấy pallet theo đúng nguyên tắc FIFO/LIFO/FEFO bỏ lên xe tải tại bãi xuất"
                 >
@@ -2927,6 +2967,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   type="button"
                   onClick={() => {
                     setSimPlaying(false);
+                    setSimPaused(false);
                     setPickingDestinationFor(null);
                     engineRef.current?.resetAnimations();
                     onClearRacks3D();
@@ -2948,7 +2989,16 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setSimPlaying((p) => !p)}
+                  onClick={() => {
+                    if (simPlaying) {
+                      setSimPlaying(false);
+                      setSimPaused(true);
+                    } else {
+                      setSimPaused(false);
+                      setSimPlaying(true);
+                      engineRef.current?.requestRender();
+                    }
+                  }}
                   className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-white/60 hover:bg-[#f1f5f9] border border-[#cbd5e1]/70 text-[#334155] font-medium text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                   title="Chạy hoặc tạm dừng xe nâng tự động luân chuyển pallet"
                 >

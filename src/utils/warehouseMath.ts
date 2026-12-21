@@ -1871,6 +1871,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'mat_p1',
         code: 'PL-0001',
+        category: 'NL',
         productGroup: 'PVC',
         lpnCode: 'LPN-VL-0001',
         lotNumber: generateStandardLotCode('PVC', d0, 1),
@@ -1911,6 +1912,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'mat_p2',
         code: 'PL-0002',
+        category: 'NL',
         productGroup: 'PVC',
         lpnCode: 'LPN-VL-0002',
         lotNumber: generateStandardLotCode('PVC', d14, 2),
@@ -1941,6 +1943,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'mat_p3',
         code: 'PL-0003',
+        category: 'NL',
         productGroup: 'TC',
         lpnCode: 'LPN-VL-0003',
         lotNumber: generateStandardLotCode('TC', d1, 1),
@@ -1971,6 +1974,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'mat_p4',
         code: 'PL-0004',
+        category: 'NL',
         productGroup: 'XM',
         lpnCode: 'LPN-VL-0004',
         lotNumber: generateStandardLotCode('XM', d20, 1),
@@ -2001,6 +2005,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'mat_p5',
         code: 'PL-0005',
+        category: 'NL',
         productGroup: 'GM',
         lpnCode: 'LPN-VL-0005',
         lotNumber: generateStandardLotCode('GM', d4, 1),
@@ -2041,6 +2046,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'cold_p1',
         code: 'PL-0001',
+        category: 'TP',
         productGroup: 'TX',
         lpnCode: 'LPN-KL-0001',
         lotNumber: generateStandardLotCode('TX', shiftDaysISO(today, -180), 1),
@@ -2071,6 +2077,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'cold_p2',
         code: 'PL-0002',
+        category: 'TP',
         productGroup: 'DL',
         lpnCode: 'LPN-KL-0002',
         lotNumber: generateStandardLotCode('DL', shiftDaysISO(today, -60), 1),
@@ -2101,6 +2108,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'cold_p3',
         code: 'PL-0003',
+        category: 'TP',
         productGroup: 'CH',
         lpnCode: 'LPN-KL-0003',
         lotNumber: generateStandardLotCode('CH', shiftDaysISO(today, -3), 1),
@@ -2131,6 +2139,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'cold_p4',
         code: 'PL-0004',
+        category: 'TP',
         productGroup: 'BA',
         lpnCode: 'LPN-KL-0004',
         lotNumber: generateStandardLotCode('BA', shiftDaysISO(today, -27), 1),
@@ -2161,6 +2170,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
       {
         id: 'cold_p5',
         code: 'PL-0005',
+        category: 'TP',
         productGroup: 'KC',
         lpnCode: 'LPN-KL-0005',
         lotNumber: generateStandardLotCode('KC', shiftDaysISO(today, -43), 1),
@@ -2201,6 +2211,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
     {
       id: 'p1',
       code: 'PL-0001',
+      category: 'GD',
       productGroup: 'HH',
       lpnCode: 'LPN-2612-0001',
       lotNumber: generateStandardLotCode('HH', shiftDaysISO(today, -25), 1),
@@ -2250,6 +2261,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
     {
       id: 'p2',
       code: 'PL-0002',
+      category: 'GD',
       productGroup: 'DN',
       lpnCode: 'LPN-2612-0002',
       lotNumber: generateStandardLotCode('DN', shiftDaysISO(today, -10), 1),
@@ -2280,6 +2292,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
     {
       id: 'p3',
       code: 'PL-0003',
+      category: 'GD',
       productGroup: 'NM',
       lpnCode: 'LPN-2612-0003',
       lotNumber: generateStandardLotCode('NM', shiftDaysISO(today, -7), 1),
@@ -2310,6 +2323,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
     {
       id: 'p4',
       code: 'PL-0004',
+      category: 'GD',
       productGroup: 'PP',
       lpnCode: 'LPN-2612-0004',
       lotNumber: generateStandardLotCode('PP', shiftDaysISO(today, -3), 1),
@@ -2340,6 +2354,7 @@ export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletReco
     {
       id: 'p5',
       code: 'PL-0005',
+      category: 'GD',
       productGroup: 'DB',
       lpnCode: 'LPN-2612-0005',
       lotNumber: generateStandardLotCode('DB', d1, 1),
@@ -2382,6 +2397,7 @@ export function createInitialAsnsForZone(zoneId: WarehouseZoneId): AsnRecord[] {
         id: 'asn_mat_1',
         asnCode: 'ASN-VL-095',
         poCode: 'PO-VL-5501',
+        category: 'NL',
         supplier: 'Nhựa Bình Minh',
         productGroup: 'PVC',
         itemName: 'Hạt nhựa nguyên sinh PVC',
@@ -2421,6 +2437,7 @@ export function createInitialAsnsForZone(zoneId: WarehouseZoneId): AsnRecord[] {
         id: 'asn_cold_1',
         asnCode: 'ASN-KL-092',
         poCode: 'PO-KL-4412',
+        category: 'TP',
         supplier: 'Công ty CP Sữa Vinamilk',
         productGroup: 'PB',
         itemName: 'Sữa chua uống Probi 65ml',
@@ -2459,6 +2476,7 @@ export function createInitialAsnsForZone(zoneId: WarehouseZoneId): AsnRecord[] {
       id: 'asn_demo_1',
       asnCode: 'ASN-2026-090',
       poCode: 'PO-2026-4412',
+      category: 'GD',
       supplier: 'Acecook Việt Nam',
       productGroup: 'HH',
       itemName: 'Mì gói Hảo Hảo Tôm Chua Cay',

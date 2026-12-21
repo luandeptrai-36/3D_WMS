@@ -42,6 +42,7 @@ import { WmsSubTab, WmsWorkflowTab } from './components/WmsWorkflowTab';
 import { OutboundSubTab, OutboundWorkflowTab } from './components/OutboundWorkflowTab';
 import { IoSignatureTab } from './components/IoSignatureTab';
 import { ImageLightboxModal, PalletDetailModal } from './components/Modals';
+import { defaultCategoryForZone } from './utils/gs1Barcode';
 
 type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'outbound' | 'io';
 
@@ -993,6 +994,7 @@ export default function App() {
       id: draftId,
       code,
       createdAtMs,
+      category: defaultCategoryForZone(zoneId),
       productGroup: effGroup,
       abcClass: undefined,
       lpnCode,

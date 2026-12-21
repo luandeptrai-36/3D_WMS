@@ -43,13 +43,19 @@ import {
 } from 'lucide-react';
 
 import {
-  PRODUCT_CATEGORIES,
   buildGs1128Payload,
   defaultCategoryForZone,
   generateSkuCode,
+  getCategoriesForZone,
   getCategoryLabel,
 } from '../utils/gs1Barcode';
 import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
+
+const ZONE_CATEGORY_HINT: Record<WarehouseZoneId, string> = {
+  normal: 'FIFO · hàng tiêu dùng, thời trang, điện tử',
+  material: 'LIFO · nguyên vật liệu, bao bì',
+  cold: 'FEFO · thực phẩm, dược phẩm (có hạn sử dụng)',
+};
 
 export type WmsSubTab = 'asn' | 'qc_lpn' | 'putaway' | 'cycle' | 'trace_sop';
 
@@ -196,6 +202,11 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     [pallets, asns]
   );
 
+  const zoneCategories = useMemo(() => getCategoriesForZone(zoneId), [zoneId]);
+  const isCategoryOutsideZone = Boolean(
+    category && !zoneCategories.some((c) => c.code === category)
+  );
+
   const existingSkus = useMemo(() => {
     const list: string[] = [];
     pallets.forEach((p) => {
@@ -333,15 +344,18 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   };
 
   useEffect(() => {
+    const zoneCats = getCategoriesForZone(zoneId);
     const defCat = defaultCategoryForZone(zoneId);
     const today = todayISO();
     const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
     setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
     setDock('Bãi nhập (IN)');
-    setCategory(defCat);
-    setProductGroup(defCat);
-    setAsnCode(generateStandardLotCode(defCat, today, seq));
-    setSkuCode(`${defCat}-SP-001`);
+    if (!zoneCats.some((c) => c.code === category)) {
+      setCategory(defCat);
+      setProductGroup(defCat);
+      setAsnCode(generateStandardLotCode(defCat, today, seq));
+      setSkuCode(generateSkuCode(defCat, itemName || 'SP', existingSkus));
+    }
     setSelectedProductKey('');
     lastAppliedBatchTsRef.current = null;
     setActiveAsnId(asns[0]?.id ?? null);
@@ -382,6 +396,10 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     e.preventDefault();
     if (!itemName.trim()) {
       setAsnMsg('Vui lòng nhập tên sản phẩm.');
+      return;
+    }
+    if (zoneId === 'cold' && !plannedExpiry.trim()) {
+      setAsnMsg('Khu C (FEFO) bắt buộc nhập Hạn sử dụng dự kiến.');
       return;
     }
     const qtyNum = Math.max(1, parseInt(expectedQty, 10) || 1);
@@ -1122,12 +1140,25 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   }}
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
                 >
-                  {PRODUCT_CATEGORIES.map((c) => (
+                  {isCategoryOutsideZone && (
+                    <option value={category} disabled>
+                      {getCategoryLabel(category)} (ngoài khu)
+                    </option>
+                  )}
+                  {zoneCategories.map((c) => (
                     <option key={c.code} value={c.code}>
                       {c.code} — {c.label}
                     </option>
                   ))}
                 </select>
+                <div className="text-[10px] text-[#64748b] mt-1">
+                  {ZONE_CATEGORY_HINT[zoneId]}
+                </div>
+                {isCategoryOutsideZone && (
+                  <div className="text-[11px] text-[#b45309] bg-[#fffbeb] border border-[#fde68a] px-2 py-1 mt-1 rounded">
+                    Phân loại này không thuộc quy tắc khu hiện tại
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-[11px] text-[#64748b] mb-1">Nhóm SP (Mã lô)</label>
@@ -1157,11 +1188,17 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#64748b] mb-1">Hạn sử dụng dự kiến</label>
+                <label className="block text-[11px] text-[#64748b] mb-1">
+                  Hạn sử dụng dự kiến
+                  {zoneId === 'cold' && (
+                    <span className="text-[#dc2626] font-semibold"> * (bắt buộc FEFO)</span>
+                  )}
+                </label>
                 <input
                   type="date"
                   value={plannedExpiry}
                   onChange={(e) => setPlannedExpiry(e.target.value)}
+                  required={zoneId === 'cold'}
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                 />
               </div>

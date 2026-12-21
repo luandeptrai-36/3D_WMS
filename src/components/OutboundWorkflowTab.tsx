@@ -44,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { CONTAINER_TYPES, SignaturePad, SignaturePadHandle } from './SignaturePad';
+import { getCategoriesForZone, getCategoryOption } from '../utils/gs1Barcode';
 
 export type OutboundSubTab =
   | 'order'
@@ -56,6 +57,7 @@ export type OutboundSubTab =
 interface ProductGroupOption {
   skuKey: string;
   skuCode?: string;
+  categoryCode?: string;
   name: string;
   unit: string;
   rootCodes: string[];
@@ -197,6 +199,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const [draftLines, setDraftLines] = useState<DraftOrderLine[]>([
     { id: 'line_1', skuKey: '', qtyRequested: '50', unit: 'thùng' },
   ]);
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [step1Msg, setStep1Msg] = useState<{ text: string; ok: boolean } | null>(null);
 
   // Step 2: Allocation working selection
@@ -258,6 +261,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     setDock('Bãi xuất (OUT)');
     setDoCode(generateDoCode(outboundOrders));
     setDraftLines([{ id: `line_${Date.now()}`, skuKey: '', qtyRequested: '50', unit: 'thùng' }]);
+    setCategoryFilter('all');
     setStep1Msg(null);
     setAllocMsg(null);
     setPickScanLpn('');
@@ -291,6 +295,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     const list: ProductGroupOption[] = [];
     byKey.forEach((items, skuKey) => {
       const rep = items[items.length - 1];
+      const catCode = rep.category || items.find((i) => i.category)?.category;
       const rootCodes = Array.from(
         new Set(items.map((i) => i.parentBatch || i.code).filter(Boolean))
       ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -298,6 +303,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       list.push({
         skuKey,
         skuCode: rep.skuCode,
+        categoryCode: catCode,
         name: rep.name,
         unit: rep.unit || 'thùng',
         rootCodes,
@@ -310,6 +316,16 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     list.sort((a, b) => a.rootLabel.localeCompare(b.rootLabel, undefined, { numeric: true }));
     return list;
   }, [pallets, reservedPalletMap]);
+
+  const zoneCategories = useMemo(() => getCategoriesForZone(zoneId), [zoneId]);
+
+  const filteredProductOptions = useMemo(
+    () =>
+      categoryFilter === 'all'
+        ? productOptions
+        : productOptions.filter((opt) => (opt.categoryCode || '') === categoryFilter),
+    [productOptions, categoryFilter]
+  );
 
   // Orders grouped by stage for badges & selectors
   const activeOrders = useMemo(
@@ -1114,6 +1130,190 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       ? ioRecords.find((r) => r.id === previewOrder.ioRecordId) || null
       : null;
 
+  const getOrderTotalWeight = (ord: OutboundOrder): number | null => {
+    const pids =
+      ord.packedPalletIds.length > 0 ? ord.packedPalletIds : ord.allocatedPalletIds;
+    if (ord.packDetails && pids.length > 0 && pids.some((pid) => Boolean(ord.packDetails?.[pid]))) {
+      return pids.reduce((sum, pid) => {
+        const packInfo = ord.packDetails?.[pid];
+        if (packInfo && Number.isFinite(packInfo.actualWeight)) {
+          return sum + packInfo.actualWeight;
+        }
+        const pal = pallets.find((p) => p.id === pid);
+        return sum + (pal ? (pal.qty || 0) * (pal.unitWeight || 0) : 0);
+      }, 0);
+    }
+    if (ord.ioRecordId) {
+      const linkedIo = ioRecords.find((r) => r.id === ord.ioRecordId);
+      if (linkedIo && Number.isFinite(linkedIo.totalWgt)) {
+        return linkedIo.totalWgt;
+      }
+    }
+    if (pids.length > 0) {
+      return pids.reduce((sum, pid) => {
+        const pal = pallets.find((p) => p.id === pid);
+        return sum + (pal ? (pal.qty || 0) * (pal.unitWeight || 0) : 0);
+      }, 0);
+    }
+    return null;
+  };
+
+  const getOrderProductLines = (
+    ord: OutboundOrder
+  ): Array<{
+    name: string;
+    unit: string;
+    qty: number;
+    qtyRequested?: number;
+    isActual: boolean;
+  }> => {
+    if (ord.status !== 'shipped') {
+      return ord.requestedItems.map((it) => ({
+        name: it.name,
+        unit: it.unit,
+        qty: it.qtyRequested,
+        qtyRequested: it.qtyRequested,
+        isActual: false,
+      }));
+    }
+
+    const palletIds =
+      ord.allocatedPalletIds.length > 0 ? ord.allocatedPalletIds : ord.packedPalletIds;
+    const linkedIo = ord.ioRecordId
+      ? ioRecords.find((r) => r.id === ord.ioRecordId) || null
+      : null;
+
+    const groups: Array<{
+      skuKey: string;
+      name: string;
+      unit: string;
+      qtyRequested?: number;
+      actualQty: number;
+      hasPalletData: boolean;
+    }> = [];
+
+    ord.requestedItems.forEach((req) => {
+      const normKey = req.skuKey || req.name.trim().toLowerCase();
+      const existing = groups.find(
+        (g) =>
+          g.skuKey === normKey ||
+          g.name.trim().toLowerCase() === req.name.trim().toLowerCase()
+      );
+      if (existing) {
+        existing.qtyRequested = (existing.qtyRequested || 0) + req.qtyRequested;
+      } else {
+        groups.push({
+          skuKey: normKey,
+          name: req.name,
+          unit: req.unit,
+          qtyRequested: req.qtyRequested,
+          actualQty: 0,
+          hasPalletData: false,
+        });
+      }
+    });
+
+    let matchedFromPallets = 0;
+    palletIds.forEach((pid) => {
+      const pal = pallets.find((p) => p.id === pid);
+      const packInfo = ord.packDetails?.[pid];
+      const effQty =
+        packInfo && Number.isFinite(packInfo.actualQty)
+          ? packInfo.actualQty
+          : pal?.qty ?? 0;
+
+      if (!pal) return;
+      matchedFromPallets++;
+      const pKey = getPalletSkuKey(pal);
+      const pNameNorm = pal.name.trim().toLowerCase();
+      const existing = groups.find(
+        (g) => g.skuKey === pKey || g.name.trim().toLowerCase() === pNameNorm
+      );
+      if (existing) {
+        existing.actualQty += effQty;
+        existing.hasPalletData = true;
+      } else {
+        groups.push({
+          skuKey: pKey,
+          name: pal.name,
+          unit: pal.unit || 'thùng',
+          qtyRequested: undefined,
+          actualQty: effQty,
+          hasPalletData: true,
+        });
+      }
+    });
+
+    if (matchedFromPallets === 0 && linkedIo && linkedIo.palletsInfo.length > 0) {
+      linkedIo.palletsInfo.forEach((info) => {
+        const iNameNorm = info.name.trim().toLowerCase();
+        const existing = groups.find((g) => g.name.trim().toLowerCase() === iNameNorm);
+        if (existing) {
+          existing.actualQty += info.qty || 0;
+          existing.hasPalletData = true;
+        } else {
+          groups.push({
+            skuKey: iNameNorm,
+            name: info.name,
+            unit: info.unit || 'thùng',
+            qtyRequested: undefined,
+            actualQty: info.qty || 0,
+            hasPalletData: true,
+          });
+        }
+      });
+    }
+
+    const hasAnyRealData = matchedFromPallets > 0 || (linkedIo?.palletsInfo.length ?? 0) > 0;
+    return groups.map((g) => ({
+      name: g.name,
+      unit: g.unit,
+      qty: hasAnyRealData ? g.actualQty : (g.qtyRequested ?? 0),
+      qtyRequested: g.qtyRequested,
+      isActual: true,
+    }));
+  };
+
+  const formatOrderProductText = (ord: OutboundOrder): string => {
+    return getOrderProductLines(ord)
+      .map((line) => {
+        const qtyStr = line.qty.toLocaleString('vi-VN');
+        if (!line.isActual) {
+          return `${line.name}: ${qtyStr} ${line.unit} (đặt)`;
+        }
+        if (line.qtyRequested !== undefined && line.qty !== line.qtyRequested) {
+          return `${line.name}: ${qtyStr} ${line.unit} (đặt ${line.qtyRequested.toLocaleString('vi-VN')})`;
+        }
+        return `${line.name}: ${qtyStr} ${line.unit}`;
+      })
+      .join(', ');
+  };
+
+  const getOrderCategoryCodes = (ord: OutboundOrder): string => {
+    const codes = new Set<string>();
+    const pids =
+      ord.allocatedPalletIds.length > 0 ? ord.allocatedPalletIds : ord.packedPalletIds;
+    pids.forEach((pid) => {
+      const pal = pallets.find((p) => p.id === pid);
+      if (pal?.category) {
+        codes.add(getCategoryOption(pal.category).code);
+      }
+    });
+    if (codes.size === 0) {
+      ord.requestedItems.forEach((req) => {
+        const matched = pallets.find(
+          (p) =>
+            getPalletSkuKey(p) === req.skuKey ||
+            p.name.trim().toLowerCase() === req.name.trim().toLowerCase()
+        );
+        if (matched?.category) {
+          codes.add(getCategoryOption(matched.category).code);
+        }
+      });
+    }
+    return codes.size > 0 ? Array.from(codes).join(', ') : '—';
+  };
+
   return (
     <div className="max-w-[1440px] mx-auto px-5 py-6 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -1240,6 +1440,22 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 </button>
               </div>
 
+              <div>
+                <label className="block text-[11px] text-[#64748b] mb-1">Phân loại</label>
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
+                >
+                  <option value="all">Tất cả phân loại</option>
+                  {zoneCategories.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.code} — {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {draftLines.map((line, idx) => (
                 <div
                   key={line.id}
@@ -1281,10 +1497,11 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                     className="w-full bg-white border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
                   >
                     <option value="">-- Chọn sản phẩm đang tồn ({zoneMeta.label}) --</option>
-                    {productOptions.map((opt) => (
+                    {filteredProductOptions.map((opt) => (
                       <option key={opt.skuKey} value={opt.skuKey}>
                         {opt.rootLabel} - {opt.name} (còn {opt.palletCount} pallet /{' '}
-                        {opt.totalQty.toLocaleString('vi-VN')} {opt.unit})
+                        {opt.totalQty.toLocaleString('vi-VN')} {opt.unit}
+                        {opt.categoryCode ? ` · ${opt.categoryCode}` : ''})
                       </option>
                     ))}
                   </select>
@@ -1404,9 +1621,17 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                       </div>
 
                       <div className="text-[11px] text-[#475569] space-y-0.5">
-                        {ord.requestedItems.map((it, i) => (
+                        {getOrderProductLines(ord).map((it, i) => (
                           <div key={i} className="font-mono-tabular">
-                            • {it.name}: <b>{it.qtyRequested}</b> {it.unit}
+                            • {it.name}: <b>{it.qty.toLocaleString('vi-VN')}</b> {it.unit}
+                            {!it.isActual ? (
+                              <span className="text-[#64748b]"> (đặt)</span>
+                            ) : it.qtyRequested !== undefined && it.qty !== it.qtyRequested ? (
+                              <span className="text-[#64748b]">
+                                {' '}
+                                (đặt {it.qtyRequested.toLocaleString('vi-VN')})
+                              </span>
+                            ) : null}
                           </div>
                         ))}
                       </div>
@@ -2647,7 +2872,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                   <th className="py-2.5 px-3">Mã DO</th>
                   <th className="py-2.5 px-3">Khách hàng</th>
                   <th className="py-2.5 px-3">Sản phẩm</th>
+                  <th className="py-2.5 px-3">Phân loại</th>
                   <th className="py-2.5 px-3 text-right">Số pallet</th>
+                  <th className="py-2.5 px-3 text-right">Tổng KL (kg)</th>
                   <th className="py-2.5 px-3">Phương tiện / Xe</th>
                   <th className="py-2.5 px-3">Thời gian</th>
                   <th className="py-2.5 px-3">Trạng thái</th>
@@ -2657,6 +2884,8 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
               <tbody className="divide-y divide-[#e2e8f0]">
                 {filteredHistory.map((ord) => {
                   const badge = STATUS_BADGE[ord.status];
+                  const totalWgt = getOrderTotalWeight(ord);
+                  const catCodes = getOrderCategoryCodes(ord);
                   const canCancel =
                     ord.pickedPalletIds.length === 0 &&
                     ord.status !== 'shipped' &&
@@ -2668,12 +2897,16 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                       </td>
                       <td className="py-2.5 px-3 text-[#0f172a] font-medium">{ord.customer}</td>
                       <td className="py-2.5 px-3 text-[#334155]">
-                        {ord.requestedItems
-                          .map((it) => `${it.name} (${it.qtyRequested} ${it.unit})`)
-                          .join(', ')}
+                        {formatOrderProductText(ord)}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono-tabular text-[#475569] whitespace-nowrap">
+                        {catCodes}
                       </td>
                       <td className="py-2.5 px-3 font-mono-tabular text-right">
                         {ord.allocatedPalletIds.length}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono-tabular text-right">
+                        {totalWgt !== null ? `${totalWgt.toLocaleString('vi-VN')} kg` : '—'}
                       </td>
                       <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
                         {ord.truck || ord.container || '—'}
@@ -2784,6 +3017,47 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                   {previewOrder.cccd || previewIoRecord?.cccd || '—'}
                 </b>
               </div>
+              <div>
+                Số pallet:{' '}
+                <b className="font-mono-tabular text-[#0f172a]">
+                  {previewOrder.allocatedPalletIds.length}
+                </b>
+              </div>
+              <div>
+                Tổng KL:{' '}
+                <b className="font-mono-tabular text-[#0f172a]">
+                  {(() => {
+                    const w = getOrderTotalWeight(previewOrder);
+                    return w !== null ? `${w.toLocaleString('vi-VN')} kg` : '—';
+                  })()}
+                </b>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-[#0f766e]">
+                {previewOrder.status === 'shipped'
+                  ? 'Sản phẩm thực giao'
+                  : 'Sản phẩm đặt xuất'}
+              </div>
+              <div className="border border-[#dbe3ec] divide-y divide-[#e2e8f0] text-xs">
+                {getOrderProductLines(previewOrder).map((it, idx) => (
+                  <div key={idx} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <span className="font-medium text-[#0f172a]">{it.name}</span>
+                    <span className="font-mono-tabular text-[#334155]">
+                      <b>{it.qty.toLocaleString('vi-VN')}</b> {it.unit}
+                      {!it.isActual ? (
+                        <span className="text-[#64748b]"> (đặt)</span>
+                      ) : it.qtyRequested !== undefined && it.qty !== it.qtyRequested ? (
+                        <span className="text-[#64748b]">
+                          {' '}
+                          (đặt {it.qtyRequested.toLocaleString('vi-VN')})
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -2794,6 +3068,11 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 {previewOrder.allocatedPalletIds.map((pid) => {
                   const p = pallets.find((x) => x.id === pid);
                   const pd = previewOrder.packDetails?.[pid];
+                  const palQty = pd ? pd.actualQty : p?.qty ?? 0;
+                  const palWgt =
+                    pd && Number.isFinite(pd.actualWeight)
+                      ? pd.actualWeight
+                      : (p?.qty ?? 0) * (p?.unitWeight ?? 0);
                   return (
                     <div key={pid} className="px-3 py-2 flex items-center justify-between gap-2">
                       <span className="font-mono-tabular">
@@ -2801,7 +3080,8 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                         {p?.lotNumber ? `[${p.lotNumber}]` : ''}
                       </span>
                       <span className="font-mono-tabular text-[#475569]">
-                        {pd ? pd.actualQty : p?.qty ?? 0} {p?.unit || ''}
+                        {palQty.toLocaleString('vi-VN')} {p?.unit || ''} ·{' '}
+                        {palWgt.toLocaleString('vi-VN')} kg
                       </span>
                     </div>
                   );

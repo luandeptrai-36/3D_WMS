@@ -38,9 +38,16 @@ import {
   buildGs1128Payload,
   defaultCategoryForZone,
   generateSkuCode,
+  getCategoriesForZone,
   getCategoryLabel,
 } from '../utils/gs1Barcode';
 import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
+
+const ZONE_CATEGORY_HINT: Record<WarehouseZoneId, string> = {
+  normal: 'FIFO · hàng tiêu dùng, thời trang, điện tử',
+  material: 'LIFO · nguyên vật liệu, bao bì',
+  cold: 'FEFO · thực phẩm, dược phẩm (có hạn sử dụng)',
+};
 
 interface PalletManagerTabProps {
   zoneId: WarehouseZoneId;
@@ -116,17 +123,35 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     'all' | 'in' | 'out' | 'expiring' | 'expired' | 'quarantine' | 'locked'
   >('all');
 
-  useEffect(() => {
-    setEditId(null);
-    setStorageType(WAREHOUSE_ZONES[zoneId].defaultStorageType);
-    setCategory(defaultCategoryForZone(zoneId));
-    setFormMsg(null);
-  }, [zoneId]);
+  const zoneCategories = useMemo(() => getCategoriesForZone(zoneId), [zoneId]);
+  const isCategoryOutsideZone = Boolean(
+    category && !zoneCategories.some((c) => c.code === category)
+  );
 
   const existingSkus = useMemo(
     () => pallets.map((p) => p.skuCode || '').filter(Boolean),
     [pallets]
   );
+
+  useEffect(() => {
+    setEditId(null);
+    setStorageType(WAREHOUSE_ZONES[zoneId].defaultStorageType);
+    const zoneCats = getCategoriesForZone(zoneId);
+    if (!zoneCats.some((c) => c.code === category)) {
+      const defCat = defaultCategoryForZone(zoneId);
+      setCategory(defCat);
+      if (skuCode.trim()) {
+        setSkuCode(generateSkuCode(defCat, name || 'SP', existingSkus));
+      }
+      if (
+        productGroup.trim() &&
+        PRODUCT_CATEGORIES.some((c) => c.code === productGroup.trim().toUpperCase())
+      ) {
+        setProductGroup(defCat);
+      }
+    }
+    setFormMsg(null);
+  }, [zoneId]);
 
   const gs1PreviewPayload = useMemo(
     () =>
@@ -316,6 +341,10 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     }
     if (!dateIn) {
       setFormMsg({ text: 'Vui lòng nhập ngày vào kho.', kind: 'err' });
+      return;
+    }
+    if (zoneId === 'cold' && !expiry.trim()) {
+      setFormMsg({ text: 'Khu C (FEFO) bắt buộc nhập Hạn sử dụng (HSD).', kind: 'err' });
       return;
     }
 
@@ -697,12 +726,25 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
               }}
               className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             >
-              {PRODUCT_CATEGORIES.map((c) => (
+              {isCategoryOutsideZone && (
+                <option value={category} disabled>
+                  {getCategoryLabel(category)} (ngoài khu)
+                </option>
+              )}
+              {zoneCategories.map((c) => (
                 <option key={c.code} value={c.code}>
                   {c.code} — {c.label}
                 </option>
               ))}
             </select>
+            <div className="text-[10px] text-[#64748b] mt-1">
+              {ZONE_CATEGORY_HINT[zoneId]}
+            </div>
+            {isCategoryOutsideZone && (
+              <div className="text-[11px] text-[#b45309] bg-[#fffbeb] border border-[#fde68a] px-2 py-1 mt-1 rounded">
+                Phân loại này không thuộc quy tắc khu hiện tại
+              </div>
+            )}
           </div>
 
           <div className="sm:col-span-2">
@@ -816,11 +858,17 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#64748b] mb-1">Hạn sử dụng (HSD)</label>
+            <label className="block text-[11px] text-[#64748b] mb-1">
+              Hạn sử dụng (HSD)
+              {zoneId === 'cold' && (
+                <span className="text-[#dc2626] font-semibold"> * (bắt buộc FEFO)</span>
+              )}
+            </label>
             <input
               type="date"
               value={expiry}
               onChange={(e) => setExpiry(e.target.value)}
+              required={zoneId === 'cold'}
               className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
             />
           </div>

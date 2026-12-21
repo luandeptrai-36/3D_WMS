@@ -3,48 +3,73 @@ import { WarehouseZoneId } from '../types/warehouse';
 export interface ProductCategoryOption {
   code: string;
   label: string;
+  zoneId: WarehouseZoneId;
   gtinIndicator: string;
   gtinClassNum: string;
 }
 
 export const PRODUCT_CATEGORIES: ProductCategoryOption[] = [
   {
-    code: 'TP',
-    label: 'Thực phẩm & Đồ uống',
-    gtinIndicator: '1',
-    gtinClassNum: '1001',
-  },
-  {
-    code: 'NL',
-    label: 'Nguyên vật liệu & Hóa chất',
-    gtinIndicator: '2',
-    gtinClassNum: '2002',
-  },
-  {
-    code: 'LK',
-    label: 'Linh kiện & Thiết bị',
-    gtinIndicator: '3',
-    gtinClassNum: '3003',
-  },
-  {
     code: 'GD',
     label: 'Hàng tiêu dùng & Gia dụng',
+    zoneId: 'normal',
     gtinIndicator: '4',
     gtinClassNum: '4004',
   },
   {
-    code: 'DL',
-    label: 'Dược phẩm & Bảo quản lạnh',
-    gtinIndicator: '5',
-    gtinClassNum: '5005',
+    code: 'TT',
+    label: 'Thời trang & Phụ kiện',
+    zoneId: 'normal',
+    gtinIndicator: '7',
+    gtinClassNum: '7007',
+  },
+  {
+    code: 'DT',
+    label: 'Thiết bị điện tử',
+    zoneId: 'normal',
+    gtinIndicator: '8',
+    gtinClassNum: '8008',
+  },
+  {
+    code: 'LK',
+    label: 'Linh kiện & Thiết bị điện tử',
+    zoneId: 'normal',
+    gtinIndicator: '3',
+    gtinClassNum: '3003',
+  },
+  {
+    code: 'NL',
+    label: 'Nguyên vật liệu & Hóa chất',
+    zoneId: 'material',
+    gtinIndicator: '2',
+    gtinClassNum: '2002',
   },
   {
     code: 'BB',
     label: 'Bao bì & Vật tư phụ',
+    zoneId: 'material',
     gtinIndicator: '6',
     gtinClassNum: '6006',
   },
+  {
+    code: 'TP',
+    label: 'Thực phẩm & Đồ uống',
+    zoneId: 'cold',
+    gtinIndicator: '1',
+    gtinClassNum: '1001',
+  },
+  {
+    code: 'DL',
+    label: 'Dược phẩm & Bảo quản lạnh',
+    zoneId: 'cold',
+    gtinIndicator: '5',
+    gtinClassNum: '5005',
+  },
 ];
+
+export function getCategoriesForZone(zoneId: WarehouseZoneId): ProductCategoryOption[] {
+  return PRODUCT_CATEGORIES.filter((c) => c.zoneId === zoneId);
+}
 
 export function getCategoryOption(codeOrLabel?: string): ProductCategoryOption {
   const raw = (codeOrLabel || '').trim();
@@ -64,8 +89,8 @@ export function getCategoryLabel(codeOrLabel?: string): string {
 
 export function defaultCategoryForZone(zoneId: WarehouseZoneId): string {
   if (zoneId === 'material') return 'NL';
-  if (zoneId === 'cold') return 'DL';
-  return 'TP';
+  if (zoneId === 'cold') return 'TP';
+  return 'GD';
 }
 
 function stripVietnamese(str: string): string {
