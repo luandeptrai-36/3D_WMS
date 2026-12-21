@@ -2585,7 +2585,10 @@ export function createInitialCycleCountsForZone(zoneId: WarehouseZoneId): CycleC
         countedQty: null,
         status: 'pending',
         auditor: 'Phạm Văn Minh',
-        note: 'Kiểm kê mù định kỳ nhóm A Khu B',
+        note: 'Kiểm kê luân phiên nhóm A theo ABC (đếm mù)',
+        countMode: 'cycle',
+        sessionId: 'cc_seed',
+        abcClass: 'A',
       },
     ];
   }
@@ -2604,7 +2607,10 @@ export function createInitialCycleCountsForZone(zoneId: WarehouseZoneId): CycleC
         countedQty: null,
         status: 'pending',
         auditor: 'Phạm Văn Minh',
-        note: 'Kiểm kê mù định kỳ Khu C FEFO',
+        note: 'Kiểm kê luân phiên nhóm A theo ABC (đếm mù)',
+        countMode: 'cycle',
+        sessionId: 'cc_seed',
+        abcClass: 'A',
       },
     ];
   }
@@ -2622,7 +2628,10 @@ export function createInitialCycleCountsForZone(zoneId: WarehouseZoneId): CycleC
       countedQty: null,
       status: 'pending',
       auditor: 'Phạm Văn Minh',
-      note: 'Kiểm kê định kỳ nhóm A Khu A',
+      note: 'Kiểm kê luân phiên nhóm A theo ABC (đếm mù)',
+      countMode: 'cycle',
+      sessionId: 'cc_seed',
+      abcClass: 'A',
     },
   ];
 }

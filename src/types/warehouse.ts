@@ -175,6 +175,9 @@ export interface CycleCountTask {
   status: 'pending' | 'counted_match' | 'variance_pending' | 'approved';
   auditor: string;
   note: string;
+  countMode?: 'cycle' | 'full';
+  sessionId?: string;
+  abcClass?: AbcClass;
 }
 
 export interface IoPalletSummary {

@@ -138,12 +138,23 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
           : a
       )
     : createInitialAsnsForZone(zoneId);
+  const abcForNormalize = computeAbcClassification(normalizedPallets);
   const normalizedCycleCounts = Array.isArray(store.cycleCounts)
-    ? store.cycleCounts.map((cc) => ({
-        ...cc,
-        palletCode: cc.palletCode ? cc.palletCode.replace(/^(VL|KL)-/, 'PL-') : cc.palletCode,
-        locationCode: normalizeLegacyLocLabel(cc.locationCode, zoneId),
-      }))
+    ? store.cycleCounts.map((cc) => {
+        const matchedPallet = normalizedPallets.find((p) => p.id === cc.palletId);
+        return {
+          ...cc,
+          palletCode: cc.palletCode ? cc.palletCode.replace(/^(VL|KL)-/, 'PL-') : cc.palletCode,
+          locationCode: normalizeLegacyLocLabel(cc.locationCode, zoneId),
+          countMode: cc.countMode ?? 'cycle',
+          sessionId: cc.sessionId ?? 'cc_lacuu',
+          abcClass:
+            cc.abcClass ??
+            abcForNormalize.classMap.get(cc.palletId) ??
+            matchedPallet?.abcClass ??
+            'C',
+        };
+      })
     : createInitialCycleCountsForZone(zoneId);
   return {
     ...store,
@@ -1721,14 +1732,17 @@ export default function App() {
     setActiveTab('warehouse');
   };
 
-  const handleAddCycleCount = (task: CycleCountTask) => {
-    setCycleCounts((prev) => [task, ...prev]);
+  const handleAddCycleCountBatch = (tasks: CycleCountTask[]) => {
+    if (tasks.length === 0) return;
+    setCycleCounts((prev) => [...tasks, ...prev]);
   };
 
   const handleUpdateCycleCount = (task: CycleCountTask, adjustedQty?: number) => {
     setCycleCounts((prev) => prev.map((c) => (c.id === task.id ? task : c)));
     if (typeof adjustedQty === 'number') {
       const nowStr = nowLocalISO().replace('T', ' ');
+      const modeLabel =
+        task.countMode === 'full' ? 'kiểm kê toàn bộ' : 'kiểm kê luân phiên ABC';
       setPallets((prev) =>
         prev.map((p) =>
           p.id === task.palletId
@@ -1744,7 +1758,7 @@ export default function App() {
                     fromLoc: task.locationCode,
                     toLoc: task.locationCode,
                     actor: 'Quản lý kho (Phê duyệt)',
-                    note: `Điều chỉnh tồn từ ${task.bookQty} → ${adjustedQty} ${p.unit} sau kiểm kê mù`,
+                    note: `Điều chỉnh tồn từ ${task.bookQty} → ${adjustedQty} ${p.unit} sau ${modeLabel}`,
                   },
                 ],
               }
@@ -2375,8 +2389,9 @@ export default function App() {
           zoneId={zoneId}
           pallets={pallets}
           cycleCounts={cycleCounts}
-          onAddCycleCount={handleAddCycleCount}
+          onAddCycleCountBatch={handleAddCycleCountBatch}
           onUpdateCycleCount={handleUpdateCycleCount}
+          onLocateIn3D={handleLocateIn3D}
           layout={layout}
           slotAssignments={slotAssignments}
         />
