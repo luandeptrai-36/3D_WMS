@@ -1771,6 +1771,54 @@ export function suggestFefoFifoAllocation(
   return eligible.sort((a, b) => comparePalletsByRule(a, b, strategy));
 }
 
+/**
+ * Keeps FIFO/LIFO/FEFO ordering across distinct lots/pallets intact, while reversing child pallets
+ * sharing the same parentBatch so later-created children (e.g. PL-006-2 before PL-006-1) are picked first.
+ */
+export function reorderOutboundPickPriority(ordered: PalletRecord[]): PalletRecord[] {
+  if (ordered.length <= 1) return ordered;
+  const result = [...ordered];
+  const groupIndices = new Map<string, number[]>();
+
+  ordered.forEach((p, idx) => {
+    const parent = p.parentBatch?.trim();
+    if (!parent) return;
+    const list = groupIndices.get(parent);
+    if (list) list.push(idx);
+    else groupIndices.set(parent, [idx]);
+  });
+
+  const parseChildSuffix = (code: string, parent: string): number => {
+    const prefix = `${parent}-`;
+    if (code.startsWith(prefix)) {
+      const n = parseInt(code.slice(prefix.length), 10);
+      if (Number.isFinite(n)) return n;
+    }
+    const m = code.match(/-(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n)) return n;
+    }
+    return 0;
+  };
+
+  groupIndices.forEach((indices, parent) => {
+    if (indices.length <= 1) return;
+    const sorted = indices
+      .map((idx) => ordered[idx])
+      .sort((a, b) => {
+        const diffChrono = getPalletChronoOrder(b) - getPalletChronoOrder(a);
+        if (diffChrono !== 0) return diffChrono;
+        return parseChildSuffix(b.code, parent) - parseChildSuffix(a.code, parent);
+      });
+    indices.forEach((slotPos, k) => {
+      result[slotPos] = sorted[k];
+    });
+  });
+
+  return result;
+}
+
 export function resolveSlotAssignments(
   pallets: PalletRecord[],
   capacity: number

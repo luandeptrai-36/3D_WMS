@@ -19,6 +19,7 @@ import {
   locLabel,
   nowLocalISO,
   palletStatus,
+  reorderOutboundPickPriority,
   slotIndexToRCL,
   suggestFefoFifoAllocation,
 } from '../utils/warehouseMath';
@@ -401,7 +402,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const computeSuggestedAllocationForOrder = (
     order: OutboundOrder
   ): { ids: string[]; pickQtys: Record<string, number> } => {
-    const orderedAll = suggestFefoFifoAllocation(pallets, zoneMeta.rule);
+    const orderedAll = reorderOutboundPickPriority(
+      suggestFefoFifoAllocation(pallets, zoneMeta.rule)
+    );
     const chosen: string[] = [];
     const chosenSet = new Set<string>();
     const pickQtys: Record<string, number> = {};
@@ -644,7 +647,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     };
 
     // Use suggestFefoFifoAllocation as source of truth for ordering
-    const baseOrdered = suggestFefoFifoAllocation(pallets, zoneMeta.rule).filter((p) => {
+    const baseOrdered = reorderOutboundPickPriority(
+      suggestFefoFifoAllocation(pallets, zoneMeta.rule)
+    ).filter((p) => {
       if (!matchesOrderProduct(p)) return false;
       if (p.putAwayVerified === false) return false;
       const holder = reservedPalletMap.get(p.id);
@@ -1009,7 +1014,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const getReplacementCandidates = (damagedPallet: PalletRecord): PalletRecord[] => {
     if (!packOrder) return [];
     const targetKey = getPalletSkuKey(damagedPallet);
-    return suggestFefoFifoAllocation(pallets, zoneMeta.rule).filter((cand) => {
+    return reorderOutboundPickPriority(
+      suggestFefoFifoAllocation(pallets, zoneMeta.rule)
+    ).filter((cand) => {
       if (cand.id === damagedPallet.id) return false;
       if (cand.putAwayVerified === false) return false;
       if (packOrder.allocatedPalletIds.includes(cand.id)) return false;
@@ -1562,9 +1569,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                     <option value="">-- Chọn sản phẩm đang tồn ({zoneMeta.label}) --</option>
                     {filteredProductOptions.map((opt) => (
                       <option key={opt.skuKey} value={opt.skuKey}>
-                        {opt.rootLabel} - {opt.name} (còn {opt.palletCount} pallet /{' '}
-                        {opt.totalQty.toLocaleString('vi-VN')} {opt.unit}
-                        {opt.categoryCode ? ` · ${opt.categoryCode}` : ''})
+                        {opt.skuCode ? `${opt.name} · SKU ${opt.skuCode}` : opt.name}
                       </option>
                     ))}
                   </select>
