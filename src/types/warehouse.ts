@@ -107,6 +107,7 @@ export interface PalletRecord {
   asnCode?: string;
   putAwayVerified?: boolean;
   createdAtMs?: number;
+  staged?: { orderId: string; doCode: string; at: string };
   movementHistory?: MovementLogEntry[];
 }
 
@@ -212,6 +213,7 @@ export type OutboundOrderStatus =
   | 'allocated'
   | 'picking'
   | 'packed'
+  | 'awaiting_approval'
   | 'shipped'
   | 'cancelled';
 
@@ -243,12 +245,18 @@ export interface OutboundOrder {
   requestedItems: OutboundRequestedItem[];
   status: OutboundOrderStatus;
   allocatedPalletIds: string[];
+  pickQtyByPallet?: Record<string, number>;
   pickedPalletIds: string[];
   packedPalletIds: string[];
   packDetails?: Record<string, OutboundPackItem>;
   strategy: 'FIFO' | 'LIFO' | 'FEFO';
   zoneId: WarehouseZoneId;
   createdAt: string;
+  handedOverAt?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  approvalNote?: string;
+  rejectReason?: string;
   contType?: string;
   truck?: string;
   container?: string;
@@ -270,6 +278,7 @@ export interface PalletMoveCommand {
   kind: 'relocate' | 'inbound' | 'outbound';
   source?: 'putaway' | 'outbound_pick';
   orderId?: string;
+  pickQty?: number;
   palletId: string;
   palletCode: string;
   palletName: string;

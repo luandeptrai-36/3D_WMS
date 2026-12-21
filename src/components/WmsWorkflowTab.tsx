@@ -165,8 +165,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const [storageType, setStorageType] = useState<StorageType>(
     zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal'
   );
-  const [truckPlate, setTruckPlate] = useState('');
-  const [sealCode, setSealCode] = useState('');
   const [asnMsg, setAsnMsg] = useState<string | null>(null);
   const [selectedProductKey, setSelectedProductKey] = useState<string>('');
   const lastAppliedBatchTsRef = useRef<number | null>(null);
@@ -299,7 +297,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     setUnit(rep.unit || 'thùng');
     setUnitWeight(String(rep.unitWeight ?? 0));
     setPrice(String(rep.price ?? 0));
-    setPlannedExpiry(rep.expiry || '');
+    setPlannedExpiry(zoneId === 'cold' ? rep.expiry || '' : '');
     setStorageType(
       rep.storageType ||
         (zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal')
@@ -349,6 +347,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const today = todayISO();
     const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
     setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
+    if (zoneId !== 'cold') setPlannedExpiry('');
     setDock('Bãi nhập (IN)');
     if (!zoneCats.some((c) => c.code === category)) {
       setCategory(defCat);
@@ -409,11 +408,12 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const mfg = todayISO();
     const seq = nextLotSequenceForDay(pallets, effGroup, mfg);
     const effLot = asnCode.trim() || generateStandardLotCode(effGroup, mfg, seq);
+    const effExpiry = zoneId === 'cold' ? plannedExpiry : '';
     const gs1 = buildGs1128Payload({
       skuCode: effSku,
       categoryCode: category,
       lotNumber: effLot,
-      expiryDate: plannedExpiry,
+      expiryDate: effExpiry,
       itemName,
     });
 
@@ -436,8 +436,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       dock,
       eta,
       storageType,
-      truckPlate: truckPlate.trim(),
-      sealCode: sealCode.trim(),
+      truckPlate: '',
+      sealCode: '',
       stage: 'scheduled',
       outerCondition: 'ok',
       anomalyNote: '',
@@ -446,7 +446,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
       lotNumber: effLot,
       supplierLot: '',
       mfgDate: mfg,
-      expiryDate: plannedExpiry,
+      expiryDate: effExpiry,
       passedQty: qtyNum,
       failedQty: 0,
       lpnList: [],
@@ -469,8 +469,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     setProductGroup(category);
     setItemName('');
     setPlannedExpiry('');
-    setTruckPlate('');
-    setSealCode('');
     setSelectedProductKey('');
     setAsnMsg(
       `Đã tạo lô ${effLot} · SKU ${effSku} · GS1-128: ${gs1.hri}`
@@ -499,9 +497,12 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   };
 
   const handleGenerateLpnsAndConfirmQc = (asn: AsnRecord) => {
-    if (!asn.lotNumber.trim() || !asn.expiryDate) {
+    if (!asn.lotNumber.trim() || (zoneId === 'cold' && !asn.expiryDate)) {
       setPdaScanFeedback({
-        text: 'Bước 3 yêu cầu nhập đầy đủ Mã lô và Hạn sử dụng (HSD) trước khi in tem LPN.',
+        text:
+          zoneId === 'cold'
+            ? 'Bước 3 yêu cầu nhập đầy đủ Mã lô và Hạn sử dụng (HSD) trước khi in tem LPN.'
+            : 'Bước 3 yêu cầu nhập Mã lô trước khi in tem LPN.',
         ok: false,
       });
       return;
@@ -703,7 +704,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
 
   // Step 5 Put-away list
   const pendingPutAwayPallets = pallets.filter(
-    (p) => !palletStatus(p).out && p.putAwayVerified === false
+    (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified === false
   );
   const activePutAwayPallet =
     pendingPutAwayPallets.find((p) => p.id === selectedPutAwayId) ||
@@ -900,7 +901,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   };
 
   // Step 7 Cycle Count Handlers
-  const inStockPallets = pallets.filter((p) => !palletStatus(p).out);
+  const inStockPallets = pallets.filter((p) => !palletStatus(p).out && !p.staged);
 
   const handleCreateCycleCount = () => {
     const target = inStockPallets.find((p) => p.id === ccPalletId) || inStockPallets[0];
@@ -1187,21 +1188,21 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
                 />
               </div>
-              <div>
-                <label className="block text-[11px] text-[#64748b] mb-1">
-                  Hạn sử dụng dự kiến
-                  {zoneId === 'cold' && (
+              {zoneId === 'cold' && (
+                <div>
+                  <label className="block text-[11px] text-[#64748b] mb-1">
+                    Hạn sử dụng dự kiến
                     <span className="text-[#dc2626] font-semibold"> * (bắt buộc FEFO)</span>
-                  )}
-                </label>
-                <input
-                  type="date"
-                  value={plannedExpiry}
-                  onChange={(e) => setPlannedExpiry(e.target.value)}
-                  required={zoneId === 'cold'}
-                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                />
-              </div>
+                  </label>
+                  <input
+                    type="date"
+                    value={plannedExpiry}
+                    onChange={(e) => setPlannedExpiry(e.target.value)}
+                    required
+                    className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
+                  />
+                </div>
+              )}
               <div>
                 <label className="block text-[11px] text-[#64748b] mb-1">SL dự kiến</label>
                 <input
@@ -1264,26 +1265,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                   step={0.01}
                   value={unitVolume}
                   onChange={(e) => setUnitVolume(e.target.value)}
-                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#64748b] mb-1">Biển số xe dự kiến</label>
-                <input
-                  type="text"
-                  value={truckPlate}
-                  onChange={(e) => setTruckPlate(e.target.value)}
-                  placeholder="51C-..."
-                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#64748b] mb-1">Số seal niêm phong</label>
-                <input
-                  type="text"
-                  value={sealCode}
-                  onChange={(e) => setSealCode(e.target.value)}
-                  placeholder="SL-..."
                   className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                 />
               </div>
@@ -1367,7 +1348,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                       </span>
                       <span>KL: {totalW.toLocaleString('vi-VN')} kg</span>
                       <span>TT: {totalV.toFixed(2)} m³</span>
-                      <span>Xe: {asn.truckPlate || '—'}</span>
+                      {asn.truckPlate && <span>Xe: {asn.truckPlate}</span>}
                     </div>
 
                     {asn.stage === 'scheduled' && (
@@ -1539,17 +1520,19 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                       className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11px] text-[#64748b] mb-1">Hạn sử dụng (HSD)</label>
-                    <input
-                      type="date"
-                      value={activeAsn.expiryDate}
-                      onChange={(e) =>
-                        onUpdateAsn({ ...activeAsn, expiryDate: e.target.value })
-                      }
-                      className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                    />
-                  </div>
+                  {zoneId === 'cold' && (
+                    <div>
+                      <label className="block text-[11px] text-[#64748b] mb-1">Hạn sử dụng (HSD)</label>
+                      <input
+                        type="date"
+                        value={activeAsn.expiryDate}
+                        onChange={(e) =>
+                          onUpdateAsn({ ...activeAsn, expiryDate: e.target.value })
+                        }
+                        className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="block text-[11px] text-[#64748b] mb-1">
                       SL Đạt chuẩn (Available)
@@ -1679,7 +1662,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                               showDownload
                             />
                             <div className="text-[11px] font-mono-tabular text-[#64748b]">
-                              SKU: {activeAsn.skuCode || activeAsn.poCode} · Lô: {activeAsn.lotNumber} · HSD: {fmtDate(activeAsn.expiryDate)}
+                              SKU: {activeAsn.skuCode || activeAsn.poCode} · Lô: {activeAsn.lotNumber}
+                              {activeAsn.expiryDate ? ` · HSD: ${fmtDate(activeAsn.expiryDate)}` : ''}
                             </div>
                             <button
                               type="button"
@@ -2308,7 +2292,8 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                       </div>
                       <div className="font-mono-tabular text-[#64748b]">
                         Lô: <b className="text-[#0f172a]">{p.lotNumber || '—'}</b> · NSX:{' '}
-                        {fmtDate(p.mfgDate)} · HSD: {fmtDate(p.expiry)} · QC:{' '}
+                        {fmtDate(p.mfgDate)}
+                        {p.expiry ? ` · HSD: ${fmtDate(p.expiry)}` : ''} · QC:{' '}
                         <b className="text-[#0f172a]">{p.qcInspector || '—'}</b>
                       </div>
                       {p.movementHistory && p.movementHistory.length > 0 && (

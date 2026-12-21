@@ -295,7 +295,7 @@ function getAbcGroupKey(p: PalletRecord): string {
  * - Nhóm C: Remaining ~5-10% of value -> Tầng trên
  */
 export function computeAbcClassification(pallets: PalletRecord[]): AbcAnalysisResult {
-  const inStock = pallets.filter((p) => !p.dateOut);
+  const inStock = pallets.filter((p) => !p.dateOut && !p.staged);
   const classMap = new Map<string, AbcClass>();
   const lotValueMap = new Map<string, number>();
   const lotValuePctMap = new Map<string, number>();
@@ -760,7 +760,7 @@ function collectGroupStatsOnRack(
       : null;
 
   for (const p of existingPallets) {
-    if (p.dateOut) continue;
+    if (p.dateOut || p.staged) continue;
     if (getValueGroupKey(p) !== groupKey) continue;
     if (normTargetExp !== null) {
       const pExp = p.expiry && p.expiry.trim() ? p.expiry.trim() : '9999-12-31';
@@ -1010,7 +1010,7 @@ function pickSingleSlotInternal(
     if (newWeight !== null && existingPallets && existingPallets.length > 0) {
       const weightBySlot = new Map<number, number>();
       for (const p of existingPallets) {
-        if (p.dateOut) continue;
+        if (p.dateOut || p.staged) continue;
         const sIdx = slotAssignments ? slotAssignments.get(p.id) : p.slotIndex;
         if (typeof sIdx !== 'number' || !usedSlots.has(sIdx)) continue;
         weightBySlot.set(sIdx, getPalletWeight(p));
@@ -1100,7 +1100,7 @@ function pickSingleSlotInternal(
     let hasPositioned = false;
 
     for (const p of existingPallets) {
-      if (p.dateOut) continue;
+      if (p.dateOut || p.staged) continue;
       const sIdx = slotAssignments ? slotAssignments.get(p.id) : p.slotIndex;
       if (typeof sIdx !== 'number' || sIdx < 0 || sIdx >= layout.total) continue;
       if (!usedSlots.has(sIdx)) continue;
@@ -1272,7 +1272,7 @@ export function computeZoneTargetLayout(
 
   const zoneRule = WAREHOUSE_ZONES[zoneId].rule;
   const abcResult = computeAbcClassification(pallets);
-  const inStock = pallets.filter((p) => !p.dateOut);
+  const inStock = pallets.filter((p) => !p.dateOut && !p.staged);
 
   const used = new Set<number>();
   const runningPallets: PalletRecord[] = [];
@@ -1477,7 +1477,7 @@ export function suggestPutAwaySlotWithWarning(
     zoneRule === 'LIFO' ? 'material' : zoneRule === 'FEFO' ? 'cold' : 'normal';
   const [rawSkuOrName, rawPrice] = (valueGroupKey || '').split('|');
   const probeId = '__putaway_probe__';
-  const existing = (existingPallets || []).filter((p) => !p.dateOut);
+  const existing = (existingPallets || []).filter((p) => !p.dateOut && !p.staged);
   const maxCreated = existing.reduce(
     (mx, p) => (typeof p.createdAtMs === 'number' && p.createdAtMs > mx ? p.createdAtMs : mx),
     0
@@ -1567,7 +1567,7 @@ export function suggestEmptyPutAwaySlotForPallet(
   occupiedSlots?: ReadonlySet<number>
 ): number | null {
   if (layout.total <= 0) return null;
-  const targetPallet = pallets.find((p) => p.id === palletId && !p.dateOut);
+  const targetPallet = pallets.find((p) => p.id === palletId && !p.dateOut && !p.staged);
   if (!targetPallet) return null;
 
   const occupied = occupiedSlots
@@ -1583,7 +1583,7 @@ export function suggestEmptyPutAwaySlotForPallet(
 
   const locked = new Map<string, number>();
   for (const p of pallets) {
-    if (p.id === palletId || p.dateOut || p.putAwayVerified === false) continue;
+    if (p.id === palletId || p.dateOut || p.staged || p.putAwayVerified === false) continue;
     if (
       p.slotLocked &&
       typeof p.slotIndex === 'number' &&
@@ -1615,7 +1615,7 @@ export function suggestEmptyPutAwaySlotForPallet(
       : targetPallet.storageType || (zoneId === 'cold' ? 'cold' : 'normal');
 
   const onRack = pallets.filter(
-    (p) => !p.dateOut && p.id !== palletId && p.putAwayVerified !== false
+    (p) => !p.dateOut && !p.staged && p.id !== palletId && p.putAwayVerified !== false
   );
   const onRackAssigns = resolveSlotAssignments(onRack, layout.total);
   const picked = pickSingleSlotInternal(
@@ -1656,7 +1656,7 @@ export function arrangeWarehouseSlots(
   const targetMap = computeZoneTargetLayout(pallets, layout, zoneId, lockedSlots);
 
   return pallets.map((p) => {
-    if (p.dateOut) return p;
+    if (p.dateOut || p.staged) return p;
     const assignedAbc = abcResult.classMap.get(p.id);
     if (p.putAwayVerified === false) {
       return { ...p, abcClass: assignedAbc };
@@ -1700,14 +1700,14 @@ export function assignBatchPutAwaySlots(
   // Preserve any explicitly locked existing slots and explicit incoming slots
   const locked = new Map<string, number>();
   for (const p of existingPallets) {
-    if (p.dateOut || p.putAwayVerified === false || !p.slotLocked) continue;
+    if (p.dateOut || p.staged || p.putAwayVerified === false || !p.slotLocked) continue;
     const sIdx = existingSlotMap ? existingSlotMap.get(p.id) : p.slotIndex;
     if (typeof sIdx === 'number' && sIdx >= 0 && sIdx < layout.total) {
       locked.set(p.id, sIdx);
     }
   }
   for (const np of prepared) {
-    if (palletStatus(np).out || np.putAwayVerified === false) continue;
+    if (palletStatus(np).out || np.staged || np.putAwayVerified === false) continue;
     if (typeof np.slotIndex === 'number' && np.slotIndex >= 0 && np.slotIndex < layout.total) {
       locked.set(np.id, np.slotIndex);
     }
@@ -1721,7 +1721,7 @@ export function assignBatchPutAwaySlots(
   );
 
   const assigned = prepared.map((np) => {
-    if (palletStatus(np).out) return np;
+    if (palletStatus(np).out || np.staged) return np;
     const assignedAbc = batchAbc.classMap.get(np.id);
     if (np.putAwayVerified === false) {
       return {
@@ -1752,7 +1752,7 @@ export function suggestFefoFifoAllocation(
   const q = searchText.trim().toLowerCase();
   const eligible = pallets.filter((p) => {
     const st = palletStatus(p);
-    if (st.out || st.effectiveQc !== 'available') return false;
+    if (st.out || p.staged || st.effectiveQc !== 'available') return false;
     if (q) {
       return (
         p.name.toLowerCase().includes(q) ||
@@ -1774,7 +1774,7 @@ export function resolveSlotAssignments(
   if (capacity <= 0) return map;
 
   const used = new Set<number>();
-  const inStock = pallets.filter((p) => !p.dateOut && p.putAwayVerified !== false);
+  const inStock = pallets.filter((p) => !p.dateOut && !p.staged && p.putAwayVerified !== false);
 
   for (const p of inStock) {
     if (

@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  IoPalletSummary,
   IoRecord,
   OutboundOrder,
   OutboundPackItem,
@@ -86,7 +85,23 @@ interface OutboundWorkflowTabProps {
   onClearOutboundReturnNotice?: () => void;
   onAddOutboundOrder: (order: OutboundOrder) => void;
   onUpdateOutboundOrder: (order: OutboundOrder) => void;
-  onShipOutboundOrder: (order: OutboundOrder, ioRecord: IoRecord) => void;
+  onHandoverOutboundOrder: (order: OutboundOrder) => void;
+  onApproveOutboundOrder: (
+    orderId: string,
+    approverName: string,
+    approvalNote?: string
+  ) => void;
+  onRejectOutboundOrder: (orderId: string, rejectReason: string) => void;
+  onManualPickOutboundPallet: (
+    orderId: string,
+    palletId: string
+  ) => {
+    updatedTargetOrder?: OutboundOrder;
+    stagedPallet?: PalletRecord;
+    fromLoc: string;
+    isPartial: boolean;
+    remainingQty: number;
+  } | void;
   onDispatchOutboundPick: (orderId: string, palletIds: string[]) => void;
   onLocateIn3D: (palletId: string) => void;
   onOpenImage: (src: string) => void;
@@ -135,6 +150,10 @@ const STATUS_BADGE: Record<
     label: 'Đã đóng gói (Chờ giao xe)',
     cls: 'bg-[#ecfdf5] text-[#0f766e] border-[#a7f3d0]',
   },
+  awaiting_approval: {
+    label: 'Chờ giao hàng (chờ kế toán duyệt)',
+    cls: 'bg-[#fef3c7] text-[#b45309] border-[#fcd34d]',
+  },
   shipped: {
     label: 'Đã giao hàng',
     cls: 'bg-[#dcfce7] text-[#15803d] border-[#86efac]',
@@ -158,7 +177,10 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   onClearOutboundReturnNotice,
   onAddOutboundOrder,
   onUpdateOutboundOrder,
-  onShipOutboundOrder,
+  onHandoverOutboundOrder,
+  onApproveOutboundOrder,
+  onRejectOutboundOrder,
+  onManualPickOutboundPallet,
   onDispatchOutboundPick,
   onLocateIn3D,
   onOpenImage,
@@ -176,11 +198,16 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   // Active working order across steps 1-5
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
 
-  // Reserved pallets across ALL active outbound orders (allocated / picking / packed)
+  // Reserved pallets across ALL active outbound orders (allocated / picking / packed / awaiting_approval)
   const reservedPalletMap = useMemo(() => {
     const map = new Map<string, OutboundOrder>();
     outboundOrders.forEach((o) => {
-      if (o.status === 'allocated' || o.status === 'picking' || o.status === 'packed') {
+      if (
+        o.status === 'allocated' ||
+        o.status === 'picking' ||
+        o.status === 'packed' ||
+        o.status === 'awaiting_approval'
+      ) {
         o.allocatedPalletIds.forEach((pid) => {
           map.set(pid, o);
         });
@@ -194,7 +221,6 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const [customer, setCustomer] = useState('');
   const [dock, setDock] = useState('Bãi xuất (OUT)');
   const [plannedTime, setPlannedTime] = useState(() => nowLocalISO());
-  const [receiverNote, setReceiverNote] = useState('');
   const [note, setNote] = useState('');
   const [draftLines, setDraftLines] = useState<DraftOrderLine[]>([
     { id: 'line_1', skuKey: '', qtyRequested: '50', unit: 'thùng' },
@@ -202,8 +228,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [step1Msg, setStep1Msg] = useState<{ text: string; ok: boolean } | null>(null);
 
-  // Step 2: Allocation working selection
+  // Step 2: Allocation working selection & exact pick quantities
   const [allocDraftIds, setAllocDraftIds] = useState<string[]>([]);
+  const [allocPickQtys, setAllocPickQtys] = useState<Record<string, number>>({});
   const [allocMsg, setAllocMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const lastAllocOrderKeyRef = useRef<string | null>(null);
 
@@ -240,10 +267,14 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const [shipFeedback, setShipFeedback] = useState<{ text: string; ok: boolean } | null>(null);
   const sigPadRef = useRef<SignaturePadHandle | null>(null);
 
-  // Step 6: History & Slip preview modal
+  // Step 6: History, Accounting Approval & Slip preview modal
   const [historySearch, setHistorySearch] = useState('');
   const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | OutboundOrder['status']>('all');
   const [previewOrderId, setPreviewOrderId] = useState<string | null>(null);
+  const [approvalOrderId, setApprovalOrderId] = useState<string | null>(null);
+  const [approverName, setApproverName] = useState('');
+  const [approvalNoteInput, setApprovalNoteInput] = useState('');
+  const [approvalModalErr, setApprovalModalErr] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -263,6 +294,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     setDraftLines([{ id: `line_${Date.now()}`, skuKey: '', qtyRequested: '50', unit: 'thùng' }]);
     setCategoryFilter('all');
     setStep1Msg(null);
+    setAllocPickQtys({});
     setAllocMsg(null);
     setPickScanLpn('');
     setPickScanSlot('');
@@ -273,6 +305,10 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     setPickFeedback(null);
     setPackFeedback(null);
     setShipFeedback(null);
+    setApprovalOrderId(null);
+    setApproverName('');
+    setApprovalNoteInput('');
+    setApprovalModalErr(null);
     setShipContType(zoneId === 'cold' ? 'Container Lạnh (Reefer)' : CONTAINER_TYPES[0].value);
     setActiveOrderId(outboundOrders.find((o) => o.status !== 'shipped' && o.status !== 'cancelled')?.id ?? null);
     lastAllocOrderKeyRef.current = null;
@@ -344,10 +380,14 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       o.status !== 'shipped' &&
       o.status !== 'cancelled' &&
       o.status !== 'packed' &&
+      o.status !== 'awaiting_approval' &&
       o.pickedPalletIds.length > 0 &&
       o.pickedPalletIds.length >= o.allocatedPalletIds.length
   ).length;
   const countStep5 = outboundOrders.filter((o) => o.status === 'packed').length;
+  const countAwaitingApproval = outboundOrders.filter(
+    (o) => o.status === 'awaiting_approval'
+  ).length;
 
   const currentOrder = useMemo(() => {
     if (activeOrderId) {
@@ -357,16 +397,20 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     return activeOrders[0] || outboundOrders[0] || null;
   }, [activeOrderId, outboundOrders, activeOrders]);
 
-  // Helper: compute suggested pallet IDs for an order using suggestFefoFifoAllocation
-  const computeSuggestedAllocationForOrder = (order: OutboundOrder): string[] => {
+  // Helper: compute suggested pallet IDs and exact pick quantities for an order
+  const computeSuggestedAllocationForOrder = (
+    order: OutboundOrder
+  ): { ids: string[]; pickQtys: Record<string, number> } => {
     const orderedAll = suggestFefoFifoAllocation(pallets, zoneMeta.rule);
     const chosen: string[] = [];
     const chosenSet = new Set<string>();
+    const pickQtys: Record<string, number> = {};
 
     order.requestedItems.forEach((reqItem) => {
       let acc = 0;
       for (const p of orderedAll) {
-        if (acc >= reqItem.qtyRequested) break;
+        const remainingNeeded = reqItem.qtyRequested - acc;
+        if (remainingNeeded <= 0) break;
         if (chosenSet.has(p.id)) continue;
         if (p.putAwayVerified === false) continue;
         const holder = reservedPalletMap.get(p.id);
@@ -376,32 +420,49 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
           pKey === reqItem.skuKey ||
           p.name.trim().toLowerCase() === reqItem.name.trim().toLowerCase();
         if (!matchesItem) continue;
+        const take = Math.max(1, Math.min(p.qty || 0, remainingNeeded));
         chosen.push(p.id);
         chosenSet.add(p.id);
-        acc += p.qty || 0;
+        pickQtys[p.id] = take;
+        acc += take;
       }
     });
 
-    return chosen;
+    return { ids: chosen, pickQtys };
   };
 
   // Sync Step 2 draft selection when switching active order
   useEffect(() => {
     if (!currentOrder) {
       setAllocDraftIds([]);
+      setAllocPickQtys({});
       lastAllocOrderKeyRef.current = null;
       return;
     }
-    const syncKey = `${currentOrder.id}:${currentOrder.status}:${currentOrder.allocatedPalletIds.join(',')}`;
+    const syncKey = `${currentOrder.id}:${currentOrder.status}:${currentOrder.allocatedPalletIds.join(',')}:${JSON.stringify(currentOrder.pickQtyByPallet || {})}`;
     if (lastAllocOrderKeyRef.current === syncKey) return;
     lastAllocOrderKeyRef.current = syncKey;
 
     if (currentOrder.allocatedPalletIds.length > 0) {
       setAllocDraftIds([...currentOrder.allocatedPalletIds]);
+      const initQtys: Record<string, number> = {};
+      currentOrder.allocatedPalletIds.forEach((pid) => {
+        const pal = pallets.find((p) => p.id === pid);
+        const maxQ = pal?.qty ?? 1;
+        const savedQ = currentOrder.pickQtyByPallet?.[pid];
+        initQtys[pid] =
+          typeof savedQ === 'number' && Number.isFinite(savedQ)
+            ? Math.max(1, Math.min(maxQ, Math.round(savedQ)))
+            : maxQ;
+      });
+      setAllocPickQtys(initQtys);
     } else if (currentOrder.status === 'draft') {
-      setAllocDraftIds(computeSuggestedAllocationForOrder(currentOrder));
+      const sugg = computeSuggestedAllocationForOrder(currentOrder);
+      setAllocDraftIds(sugg.ids);
+      setAllocPickQtys(sugg.pickQtys);
     } else {
       setAllocDraftIds([]);
+      setAllocPickQtys({});
     }
   }, [currentOrder, pallets, zoneMeta.rule, reservedPalletMap]);
 
@@ -455,6 +516,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     if (
       currentOrder &&
       currentOrder.pickedPalletIds.length > 0 &&
+      currentOrder.status !== 'awaiting_approval' &&
       currentOrder.status !== 'shipped' &&
       currentOrder.status !== 'cancelled'
     ) {
@@ -464,6 +526,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       outboundOrders.find(
         (o) =>
           o.pickedPalletIds.length > 0 &&
+          o.status !== 'awaiting_approval' &&
           o.status !== 'shipped' &&
           o.status !== 'cancelled'
       ) || null
@@ -474,6 +537,18 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     if (currentOrder && currentOrder.status === 'packed') return currentOrder;
     return outboundOrders.find((o) => o.status === 'packed') || null;
   }, [currentOrder, outboundOrders]);
+
+  // Pre-fill Step 5 form if shipOrder already has handover data (e.g. rejected back from Accounting)
+  useEffect(() => {
+    if (!shipOrder) return;
+    if (shipOrder.contType) setShipContType(shipOrder.contType);
+    if (shipOrder.truck) setShipTruck(shipOrder.truck);
+    if (shipOrder.container) setShipContainer(shipOrder.container);
+    if (shipOrder.seal) setShipSeal(shipOrder.seal);
+    if (shipOrder.driver) setShipDriver(shipOrder.driver);
+    if (shipOrder.cccd) setShipCccd(shipOrder.cccd);
+    if (shipOrder.photos && shipOrder.photos.length > 0) setShipPhotos(shipOrder.photos);
+  }, [shipOrder?.id, shipOrder?.rejectReason]);
 
   // ===================== STEP 1 HANDLERS =====================
   const handleAddDraftLine = () => {
@@ -520,7 +595,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       id: `do_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       doCode: effDoCode,
       customer: customer.trim(),
-      receiverNote: receiverNote.trim(),
+      receiverNote: '',
       dock: dock.trim() || 'Bãi xuất (OUT)',
       plannedTime: plannedTime || nowLocalISO(),
       requestedItems: validItems,
@@ -538,7 +613,6 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     setActiveOrderId(newOrder.id);
     setDoCode(generateDoCode([...outboundOrders, newOrder]));
     setCustomer('');
-    setReceiverNote('');
     setNote('');
     setDraftLines([
       { id: `line_${Date.now()}`, skuKey: '', qtyRequested: '50', unit: 'thùng' },
@@ -593,7 +667,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       else if (st.expiryState === 'expired' || st.effectiveQc === 'locked')
         reason = 'Khóa hết hạn / QC Locked';
       else if (st.effectiveQc === 'quarantine') reason = 'Đang biệt trữ QC';
-      else {
+      else if (p.staged && p.staged.orderId !== currentOrder.id) {
+        reason = `Đã giữ cho ${p.staged.doCode}`;
+      } else {
         const holder = reservedPalletMap.get(p.id);
         if (holder && holder.id !== currentOrder.id) {
           reason = `Đã giữ cho ${holder.doCode}`;
@@ -613,15 +689,14 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
           p.name.trim().toLowerCase() === req.name.trim().toLowerCase()
       );
       const selectedForProd = productCandidates.filter((p) => selectedSet.has(p.id));
-      const selectedQty = selectedForProd.reduce((s, p) => s + (p.qty || 0), 0);
+      const selectedQty = selectedForProd.reduce(
+        (s, p) => s + (allocPickQtys[p.id] ?? p.qty ?? 0),
+        0
+      );
 
       if (selectedQty < req.qtyRequested) {
         warnings.push(
           `Thiếu số lượng "${req.name}": đã chọn ${selectedQty}/${req.qtyRequested} ${req.unit}.`
-        );
-      } else if (selectedQty > req.qtyRequested) {
-        warnings.push(
-          `Thừa số lượng "${req.name}": đã chọn ${selectedQty}/${req.qtyRequested} ${req.unit} (phân bổ theo nguyên pallet).`
         );
       }
 
@@ -651,13 +726,57 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       priorityMap,
       warnings,
     };
-  }, [currentOrder, pallets, zoneMeta.rule, reservedPalletMap, allocDraftIds]);
+  }, [currentOrder, pallets, zoneMeta.rule, reservedPalletMap, allocDraftIds, allocPickQtys]);
 
   const handleToggleAllocPallet = (palletId: string) => {
     setAllocMsg(null);
-    setAllocDraftIds((prev) =>
-      prev.includes(palletId) ? prev.filter((id) => id !== palletId) : [...prev, palletId]
-    );
+    if (allocDraftIds.includes(palletId)) {
+      setAllocDraftIds((prev) => prev.filter((id) => id !== palletId));
+      setAllocPickQtys((prev) => {
+        const next = { ...prev };
+        delete next[palletId];
+        return next;
+      });
+      return;
+    }
+
+    const pal = pallets.find((p) => p.id === palletId);
+    const maxQty = pal?.qty ?? 0;
+    let take = maxQty;
+
+    if (pal && currentOrder) {
+      const pKey = getPalletSkuKey(pal);
+      const pNameNorm = pal.name.trim().toLowerCase();
+      const matchedReq = currentOrder.requestedItems.find(
+        (req) => pKey === req.skuKey || pNameNorm === req.name.trim().toLowerCase()
+      );
+      if (matchedReq) {
+        const alreadyChosenSum = allocDraftIds.reduce((sum, id) => {
+          const other = pallets.find((x) => x.id === id);
+          if (!other) return sum;
+          const oKey = getPalletSkuKey(other);
+          const oName = other.name.trim().toLowerCase();
+          if (oKey === matchedReq.skuKey || oName === matchedReq.name.trim().toLowerCase()) {
+            return sum + (allocPickQtys[id] ?? other.qty ?? 0);
+          }
+          return sum;
+        }, 0);
+        const remainingNeeded = matchedReq.qtyRequested - alreadyChosenSum;
+        if (remainingNeeded > 0) {
+          take = Math.max(1, Math.min(maxQty, remainingNeeded));
+        }
+      }
+    }
+
+    setAllocDraftIds((prev) => [...prev, palletId]);
+    setAllocPickQtys((prev) => ({ ...prev, [palletId]: take }));
+  };
+
+  const handleUpdateAllocPickQty = (palletId: string, rawVal: string, maxQty: number) => {
+    setAllocMsg(null);
+    const parsed = Math.round(parseFloat(rawVal) || 0);
+    const clamped = Math.max(1, Math.min(maxQty, parsed || 1));
+    setAllocPickQtys((prev) => ({ ...prev, [palletId]: clamped }));
   };
 
   const handleConfirmAllocation = () => {
@@ -666,11 +785,20 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       setAllocMsg({ text: 'Vui lòng chọn ít nhất 1 pallet để xác nhận phân bổ.', ok: false });
       return;
     }
+    const pickQtyByPallet: Record<string, number> = {};
+    allocDraftIds.forEach((pid) => {
+      const pal = pallets.find((p) => p.id === pid);
+      const maxQ = pal?.qty ?? 1;
+      const raw = allocPickQtys[pid] ?? maxQ;
+      pickQtyByPallet[pid] = Math.max(1, Math.min(maxQ, Math.round(raw)));
+    });
+
     const nextStatus =
       currentOrder.status === 'draft' ? 'allocated' : currentOrder.status;
     onUpdateOutboundOrder({
       ...currentOrder,
       allocatedPalletIds: [...allocDraftIds],
+      pickQtyByPallet,
       status: nextStatus,
     });
     setAllocMsg({
@@ -691,11 +819,14 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
           typeof sIdx === 'number' && layout.total > 0
             ? slotIndexToRCL(sIdx, layout)
             : null;
-        const locStr = rcl
+        const locStr = pal.staged
+          ? 'Đã lấy ra bãi xuất'
+          : rcl
           ? locLabel(rcl.row, rcl.col, rcl.lvl, zoneId)
-          : 'Ngoài kệ / Đã xuất';
+          : 'Đã lấy ra bãi xuất';
         const picked = pickingOrder.pickedPalletIds.includes(pid);
-        return { pallet: pal, slotIdx: sIdx, rcl, locStr, picked };
+        const pickQty = pickingOrder.pickQtyByPallet?.[pid] ?? pal.qty;
+        return { pallet: pal, slotIdx: sIdx, rcl, locStr, picked, pickQty };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
 
@@ -802,24 +933,26 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       return;
     }
 
-    const nextPicked = pickingOrder.pickedPalletIds.includes(pallet.id)
-      ? pickingOrder.pickedPalletIds
-      : [...pickingOrder.pickedPalletIds, pallet.id];
-    const allPicked =
-      pickingOrder.allocatedPalletIds.length > 0 &&
-      pickingOrder.allocatedPalletIds.every((id) => nextPicked.includes(id));
-
-    onUpdateOutboundOrder({
-      ...pickingOrder,
-      pickedPalletIds: nextPicked,
-      status: allPicked ? 'picking' : pickingOrder.status,
-    });
+    const res = onManualPickOutboundPallet(pickingOrder.id, pallet.id);
     setPickScanLpn('');
     setPickScanSlot('');
+    setPickLpnScanned(false);
+    setPickSlotScanned(false);
+    const updatedOrd = res?.updatedTargetOrder;
+    const allPicked = updatedOrd
+      ? updatedOrd.allocatedPalletIds.length > 0 &&
+        updatedOrd.allocatedPalletIds.every((id) => updatedOrd.pickedPalletIds.includes(id))
+      : pickingOrder.allocatedPalletIds.every(
+          (id) => id === pallet.id || pickingOrder.pickedPalletIds.includes(id)
+        );
+    const splitNote =
+      res?.isPartial && res.stagedPallet
+        ? ` (Tách ${res.stagedPallet.code}: ${res.stagedPallet.qty} ${res.stagedPallet.unit}, còn ${res.remainingQty} ${res.stagedPallet.unit} trên kệ)`
+        : '';
     setPickFeedback({
       text: allPicked
-        ? `Xác nhận 2 lớp thành công (${pallet.code} tại ${locStr}). Đã lấy đủ tất cả pallet — sẵn sàng sang Bước 4!`
-        : `Xác nhận 2 lớp thành công: ${pallet.code} tại ${locStr}. Hãy tiếp tục lấy pallet tiếp theo.`,
+        ? `Xác nhận 2 lớp thành công (${pallet.code} tại ${locStr})${splitNote}. Đã lấy đủ tất cả pallet — sẵn sàng sang Bước 4!`
+        : `Xác nhận 2 lớp thành công: ${pallet.code} tại ${locStr}${splitNote}. Hãy tiếp tục lấy pallet tiếp theo.`,
       ok: true,
     });
   };
@@ -995,77 +1128,16 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       return;
     }
 
-    const packedIds =
-      shipOrder.packedPalletIds.length > 0
-        ? shipOrder.packedPalletIds
-        : shipOrder.allocatedPalletIds;
-    const orderPallets = packedIds
-      .map((id) => pallets.find((p) => p.id === id))
-      .filter((p): p is PalletRecord => Boolean(p));
-
-    const palletsInfo: IoPalletSummary[] = orderPallets.map((p) => {
-      const packInfo = shipOrder.packDetails?.[p.id];
-      const effQty = packInfo ? packInfo.actualQty : p.qty;
-      return {
-        code: p.code,
-        name: p.name,
-        qty: effQty,
-        unit: p.unit,
-        lotNumber: p.lotNumber,
-        lpnCode: p.lpnCode,
-        expiry: p.expiry,
-        abcClass: abcResult.classMap.get(p.id),
-      };
-    });
-
-    const totalVal = orderPallets.reduce((sum, p) => {
-      const packInfo = shipOrder.packDetails?.[p.id];
-      const effQty = packInfo ? packInfo.actualQty : p.qty;
-      return sum + effQty * (p.price || 0);
-    }, 0);
-
-    const totalWgt = orderPallets.reduce((sum, p) => {
-      const packInfo = shipOrder.packDetails?.[p.id];
-      if (packInfo && Number.isFinite(packInfo.actualWeight)) return sum + packInfo.actualWeight;
-      return sum + (p.qty || 0) * (p.unitWeight || 0);
-    }, 0);
-
-    const signature = sigPadRef.current?.getDataUrl() ?? null;
+    const signature = sigPadRef.current?.getDataUrl() ?? shipOrder.signature ?? null;
     const anomalyPhotos: UploadedFileItem[] = [];
     Object.values(shipOrder.packDetails || {}).forEach((pd) => {
       if (pd.photos?.length) anomalyPhotos.push(...pd.photos);
     });
     const combinedPhotos = [...shipPhotos, ...anomalyPhotos];
 
-    const recordId = `io_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const ioRecord: IoRecord = {
-      id: recordId,
-      type: 'out',
-      strategy: shipOrder.strategy,
-      contType: shipContType,
-      truck: shipTruck.trim(),
-      cont: shipContainer.trim(),
-      seal: shipSeal.trim(),
-      person: shipDriver.trim(),
-      cccd: shipCccd.trim(),
-      time: nowLocalISO(),
-      note: [
-        `Lệnh ${shipOrder.doCode} · KH: ${shipOrder.customer}`,
-        shipNote.trim(),
-      ]
-        .filter(Boolean)
-        .join(' — '),
-      palletsInfo,
-      totalPallets: orderPallets.length,
-      totalVal,
-      totalWgt,
-      signature,
-      photos: combinedPhotos,
-    };
-
-    const shippedOrder: OutboundOrder = {
+    const handoverOrder: OutboundOrder = {
       ...shipOrder,
-      status: 'shipped',
+      status: 'awaiting_approval',
       contType: shipContType,
       truck: shipTruck.trim(),
       container: shipContainer.trim(),
@@ -1074,11 +1146,12 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       cccd: shipCccd.trim(),
       signature,
       photos: combinedPhotos,
-      ioRecordId: recordId,
+      handedOverAt: nowLocalISO().replace('T', ' '),
+      rejectReason: undefined,
       note: [shipOrder.note, shipNote.trim()].filter(Boolean).join(' · '),
     };
 
-    onShipOutboundOrder(shippedOrder, ioRecord);
+    onHandoverOutboundOrder(handoverOrder);
 
     setShipTruck('');
     setShipContainer('');
@@ -1089,7 +1162,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     setShipPhotos([]);
     sigPadRef.current?.clear();
     setShipFeedback({
-      text: `Đã hoàn tất giao hàng lệnh ${shipOrder.doCode}. Phiếu xuất kho & chữ ký đã lưu vào Lịch sử và đồng bộ sang tab "Nhập / Xuất kho & Ký nhận".`,
+      text: `Đã bàn giao lệnh ${shipOrder.doCode}. Trạng thái: Chờ giao hàng - chờ kế toán duyệt. Tồn kho sẽ được trừ sau khi kế toán duyệt.`,
       ok: true,
     });
   };
@@ -1167,7 +1240,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
     qtyRequested?: number;
     isActual: boolean;
   }> => {
-    if (ord.status !== 'shipped') {
+    if (ord.status !== 'shipped' && ord.status !== 'awaiting_approval') {
       return ord.requestedItems.map((it) => ({
         name: it.name,
         unit: it.unit,
@@ -1335,7 +1408,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
               ['picking', `3. Lấy hàng (Picking) (${countStep3})`],
               ['pack', `4. Kiểm & đóng gói (${countStep4})`],
               ['ship', `5. Giao xe & ký nhận (${countStep5})`],
-              ['history', '6. Lịch sử xuất'],
+              ['history', `6. Duyệt & Lịch sử xuất (${countAwaitingApproval})`],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -1404,16 +1477,6 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#64748b] mb-1">Ghi chú người nhận</label>
-                <input
-                  type="text"
-                  value={receiverNote}
-                  onChange={(e) => setReceiverNote(e.target.value)}
-                  placeholder="VD: Giao trước 17h"
-                  className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a]"
-                />
-              </div>
-              <div className="col-span-2">
                 <label className="block text-[11px] text-[#64748b] mb-1">Ghi chú lệnh xuất</label>
                 <input
                   type="text"
@@ -1694,6 +1757,19 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                               Giao xe &amp; ký nhận <ArrowRight className="w-3 h-3" />
                             </button>
                           )}
+                          {ord.status === 'awaiting_approval' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveOrderId(ord.id);
+                                setSubTab('history');
+                              }}
+                              className="text-[#b45309] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              Kế toán duyệt <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1732,7 +1808,12 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
               >
                 <option value="">-- Chọn lệnh xuất --</option>
                 {outboundOrders
-                  .filter((o) => o.status !== 'shipped' && o.status !== 'cancelled')
+                  .filter(
+                    (o) =>
+                      o.status !== 'awaiting_approval' &&
+                      o.status !== 'shipped' &&
+                      o.status !== 'cancelled'
+                  )
                   .map((o) => (
                     <option key={o.id} value={o.id}>
                       {o.doCode} — {o.customer} ({STATUS_BADGE[o.status].label})
@@ -1743,7 +1824,9 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setAllocDraftIds(computeSuggestedAllocationForOrder(currentOrder));
+                    const sugg = computeSuggestedAllocationForOrder(currentOrder);
+                    setAllocDraftIds(sugg.ids);
+                    setAllocPickQtys(sugg.pickQtys);
                     setAllocMsg(null);
                   }}
                   className="bg-[#f1f5f9] hover:bg-[#e2e8f0] border border-[#cbd5e1] px-3 py-1.5 text-xs font-semibold text-[#0f766e] cursor-pointer"
@@ -1754,7 +1837,10 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
             </div>
           </div>
 
-          {!currentOrder || currentOrder.status === 'shipped' || currentOrder.status === 'cancelled' ? (
+          {!currentOrder ||
+          currentOrder.status === 'awaiting_approval' ||
+          currentOrder.status === 'shipped' ||
+          currentOrder.status === 'cancelled' ? (
             <div className="py-8 text-center text-xs text-[#64748b] border border-dashed border-[#dbe3ec]">
               Hãy tạo hoặc chọn một lệnh xuất ở Bước 1 để tiến hành phân bổ pallet.
             </div>
@@ -1770,7 +1856,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                         (getPalletSkuKey(p) === req.skuKey ||
                           p.name.trim().toLowerCase() === req.name.trim().toLowerCase())
                     )
-                    .reduce((s, p) => s + (p.qty || 0), 0);
+                    .reduce((s, p) => s + (allocPickQtys[p.id] ?? p.qty ?? 0), 0);
                   const ok = selQty >= req.qtyRequested;
                   return (
                     <div
@@ -1813,8 +1899,10 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                       <th className="py-2.5 px-3">Vị trí 3D</th>
                       <th className="py-2.5 px-3">Lô (Lot)</th>
                       <th className="py-2.5 px-3">Ngày nhập</th>
-                      <th className="py-2.5 px-3">HSD</th>
-                      <th className="py-2.5 px-3 text-right">SL</th>
+                      {zoneId === 'cold' && <th className="py-2.5 px-3">HSD</th>}
+                      <th className="py-2.5 px-3 text-right">SL trên kệ</th>
+                      <th className="py-2.5 px-3 text-right">SL lấy</th>
+                      <th className="py-2.5 px-3 text-right">Còn lại trên kệ</th>
                       <th className="py-2.5 px-3">Trạng thái</th>
                     </tr>
                   </thead>
@@ -1822,14 +1910,17 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                     {allocationViewData.eligibleOrdered.map((p) => {
                       const prio = allocationViewData.priorityMap.get(p.id) || 0;
                       const checked = allocDraftIds.includes(p.id);
+                      const pickQty = allocPickQtys[p.id] ?? p.qty;
+                      const remQty = checked ? Math.max(0, p.qty - pickQty) : p.qty;
                       const sIdx = slotAssignments.get(p.id);
-                      const locStr =
-                        typeof sIdx === 'number' && layout.total > 0
-                          ? (() => {
-                              const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-                              return locLabel(row, col, lvl, zoneId);
-                            })()
-                          : 'Ngoài kệ';
+                      const locStr = p.staged
+                        ? 'Ở bãi xuất (chờ giao)'
+                        : typeof sIdx === 'number' && layout.total > 0
+                        ? (() => {
+                            const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
+                            return locLabel(row, col, lvl, zoneId);
+                          })()
+                        : 'Ngoài kệ';
                       return (
                         <tr
                           key={p.id}
@@ -1874,11 +1965,45 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                           <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
                             {fmtDate(p.dateIn)}
                           </td>
-                          <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
-                            {p.expiry ? fmtDate(p.expiry) : '—'}
-                          </td>
+                          {zoneId === 'cold' && (
+                            <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
+                              {p.expiry ? fmtDate(p.expiry) : '—'}
+                            </td>
+                          )}
                           <td className="py-2.5 px-3 font-mono-tabular text-right">
                             {p.qty} {p.unit}
+                          </td>
+                          <td
+                            className="py-2.5 px-3 text-right"
+                            onClick={(e) => {
+                              if (checked) e.stopPropagation();
+                            }}
+                          >
+                            {checked ? (
+                              <input
+                                type="number"
+                                min={1}
+                                max={p.qty}
+                                value={pickQty}
+                                onChange={(e) =>
+                                  handleUpdateAllocPickQty(p.id, e.target.value, p.qty)
+                                }
+                                className="w-20 bg-white border border-[#0f766e] px-2 py-0.5 text-xs font-mono-tabular text-right text-[#0f172a]"
+                              />
+                            ) : (
+                              <span className="text-[#94a3b8] font-mono-tabular">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-right">
+                            <span
+                              className={
+                                checked && remQty > 0
+                                  ? 'text-[#0284c7] font-semibold'
+                                  : 'text-[#64748b]'
+                              }
+                            >
+                              {remQty} {p.unit}
+                            </span>
                           </td>
                           <td className="py-2.5 px-3 text-[#15803d] font-medium">
                             Khả dụng ({zoneMeta.rule})
@@ -1889,13 +2014,14 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
 
                     {allocationViewData.blockedOrReserved.map(({ pallet: p, reason }) => {
                       const sIdx = slotAssignments.get(p.id);
-                      const locStr =
-                        typeof sIdx === 'number' && layout.total > 0
-                          ? (() => {
-                              const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-                              return locLabel(row, col, lvl, zoneId);
-                            })()
-                          : 'Ngoài kệ';
+                      const locStr = p.staged
+                        ? 'Ở bãi xuất (chờ giao)'
+                        : typeof sIdx === 'number' && layout.total > 0
+                        ? (() => {
+                            const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
+                            return locLabel(row, col, lvl, zoneId);
+                          })()
+                        : 'Ngoài kệ';
                       return (
                         <tr key={p.id} className="bg-[#fef2f2]/60 text-[#64748b]">
                           <td className="py-2.5 px-3">
@@ -1908,9 +2034,15 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                           <td className="py-2.5 px-3 font-mono-tabular">{locStr}</td>
                           <td className="py-2.5 px-3 font-mono-tabular">{p.lotNumber || '—'}</td>
                           <td className="py-2.5 px-3 font-mono-tabular">{fmtDate(p.dateIn)}</td>
-                          <td className="py-2.5 px-3 font-mono-tabular">
-                            {p.expiry ? fmtDate(p.expiry) : '—'}
+                          {zoneId === 'cold' && (
+                            <td className="py-2.5 px-3 font-mono-tabular">
+                              {p.expiry ? fmtDate(p.expiry) : '—'}
+                            </td>
+                          )}
+                          <td className="py-2.5 px-3 font-mono-tabular text-right">
+                            {p.qty} {p.unit}
                           </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-right">—</td>
                           <td className="py-2.5 px-3 font-mono-tabular text-right">
                             {p.qty} {p.unit}
                           </td>
@@ -2069,7 +2201,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#e2e8f0]">
-                      {pickingList.map(({ pallet, slotIdx, locStr, picked }, idx) => (
+                      {pickingList.map(({ pallet, slotIdx, locStr, picked, pickQty }, idx) => (
                         <tr
                           key={pallet.id}
                           className={picked ? 'bg-[#ecfdf5]/50' : 'hover:bg-[#f8fafc]'}
@@ -2089,7 +2221,16 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                             {locStr}
                           </td>
                           <td className="py-2.5 px-3 font-mono-tabular text-right">
-                            {pallet.qty} {pallet.unit}
+                            {!picked && pickQty < pallet.qty ? (
+                              <span>
+                                <b className="text-[#0284c7]">Lấy {pickQty}</b> / {pallet.qty}{' '}
+                                {pallet.unit}
+                              </span>
+                            ) : (
+                              <span>
+                                {pallet.qty} {pallet.unit}
+                              </span>
+                            )}
                           </td>
                           <td className="py-2.5 px-3">
                             {picked ? (
@@ -2324,6 +2465,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 .filter(
                   (o) =>
                     o.pickedPalletIds.length > 0 &&
+                    o.status !== 'awaiting_approval' &&
                     o.status !== 'shipped' &&
                     o.status !== 'cancelled'
                 )
@@ -2558,8 +2700,8 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                                 onClick={() => handleReplaceDamagedPallet(pal.id, rep.id)}
                                 className="bg-white hover:bg-[#ecfdf5] border border-[#0f766e] text-[#0f766e] px-2.5 py-1 text-[11px] font-mono-tabular cursor-pointer"
                               >
-                                Đổi sang {rep.code} - {rep.name} ({rep.qty} {rep.unit} · HSD{' '}
-                                {rep.expiry ? fmtDate(rep.expiry) : '—'})
+                                Đổi sang {rep.code} - {rep.name} ({rep.qty} {rep.unit}
+                                {rep.expiry ? ` · HSD ${fmtDate(rep.expiry)}` : ''})
                               </button>
                             ))}
                           </div>
@@ -2621,7 +2763,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 Bước 5: Giao xe, bàn giao chứng từ &amp; Ký nhận điện tử
               </h3>
               <p className="text-xs text-[#64748b] mt-0.5">
-                Hoàn tất sẽ tự tạo phiếu xuất kho đồng bộ sang tab &quot;Nhập / Xuất kho &amp; Ký nhận&quot;.
+                Hoàn tất bàn giao xe &amp; ký nhận để gửi kế toán duyệt xuất kho. Tồn kho chỉ trừ sau khi kế toán duyệt.
               </p>
             </div>
             <select
@@ -2649,6 +2791,15 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
             </div>
           ) : (
             <>
+              {shipOrder.rejectReason && (
+                <div className="bg-[#fef2f2] border border-[#fecaca] rounded-lg px-4 py-3 flex items-start gap-2 text-xs text-[#b91c1c]">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <b>Kế toán từ chối:</b> {shipOrder.rejectReason}
+                  </div>
+                </div>
+              )}
+
               {/* Summary Strip */}
               <div className="bg-[#f8fafc] border border-[#dbe3ec] rounded-lg p-3.5 text-xs space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2801,7 +2952,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                 className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-5 py-2 text-xs inline-flex items-center gap-2 cursor-pointer"
               >
                 <FileCheck2 className="w-4 h-4" />
-                Hoàn tất giao hàng &amp; Lưu phiếu xuất
+                Hoàn tất bàn giao &amp; Gửi kế toán duyệt
               </button>
             </>
           )}
@@ -2821,7 +2972,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                   onClick={() => setSubTab('history')}
                   className="mt-1.5 inline-flex items-center gap-1 text-[#0f766e] font-semibold hover:underline cursor-pointer"
                 >
-                  Xem Bước 6: Lịch sử xuất <ArrowRight className="w-3.5 h-3.5" />
+                  Sang Bước 6: Duyệt &amp; Lịch sử xuất <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
@@ -2829,135 +2980,259 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
         </form>
       )}
 
-      {/* ===================== STEP 6: LỊCH SỬ XUẤT ===================== */}
-      {subTab === 'history' && (
-        <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-semibold text-[#0f766e] inline-flex items-center gap-1.5">
-                <History className="w-4 h-4" />
-                Bước 6: Lịch sử lệnh xuất &amp; Phiếu bàn giao ({zoneMeta.label})
-              </h3>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5 flex-1 max-w-xl justify-end">
-              <input
-                type="text"
-                value={historySearch}
-                onChange={(e) => setHistorySearch(e.target.value)}
-                placeholder="Tìm mã DO, khách hàng, mã pallet..."
-                className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] px-3 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-              />
-              <select
-                value={historyStatusFilter}
-                onChange={(e) =>
-                  setHistoryStatusFilter(e.target.value as 'all' | OutboundOrder['status'])
-                }
-                className="bg-[#f8fafc] border border-[#cbd5e1] px-3 py-1.5 text-xs text-[#0f172a]"
-              >
-                <option value="all">Tất cả trạng thái</option>
-                <option value="shipped">Đã giao hàng</option>
-                <option value="packed">Đã đóng gói</option>
-                <option value="picking">Đã lấy hàng</option>
-                <option value="allocated">Đã phân bổ</option>
-                <option value="draft">Nháp</option>
-                <option value="cancelled">Đã hủy</option>
-              </select>
-            </div>
-          </div>
+      {/* ===================== STEP 6: DUYỆT & LỊCH SỬ XUẤT ===================== */}
+      {subTab === 'history' && (() => {
+        const awaitingOrders = outboundOrders
+          .filter((o) => o.status === 'awaiting_approval')
+          .slice()
+          .sort((a, b) => (b.handedOverAt || b.createdAt || '').localeCompare(a.handedOverAt || a.createdAt || ''));
 
-          <div className="overflow-x-auto border border-[#dbe3ec]">
-            <table className="w-full border-collapse text-xs">
-              <thead>
-                <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
-                  <th className="py-2.5 px-3">Mã DO</th>
-                  <th className="py-2.5 px-3">Khách hàng</th>
-                  <th className="py-2.5 px-3">Sản phẩm</th>
-                  <th className="py-2.5 px-3">Phân loại</th>
-                  <th className="py-2.5 px-3 text-right">Số pallet</th>
-                  <th className="py-2.5 px-3 text-right">Tổng KL (kg)</th>
-                  <th className="py-2.5 px-3">Phương tiện / Xe</th>
-                  <th className="py-2.5 px-3">Thời gian</th>
-                  <th className="py-2.5 px-3">Trạng thái</th>
-                  <th className="py-2.5 px-3">Thao tác</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#e2e8f0]">
-                {filteredHistory.map((ord) => {
-                  const badge = STATUS_BADGE[ord.status];
-                  const totalWgt = getOrderTotalWeight(ord);
-                  const catCodes = getOrderCategoryCodes(ord);
-                  const canCancel =
-                    ord.pickedPalletIds.length === 0 &&
-                    ord.status !== 'shipped' &&
-                    ord.status !== 'cancelled';
-                  return (
-                    <tr key={ord.id} className="hover:bg-[#f8fafc]">
-                      <td className="py-2.5 px-3 font-mono-tabular font-semibold text-[#0f766e]">
-                        {ord.doCode}
-                      </td>
-                      <td className="py-2.5 px-3 text-[#0f172a] font-medium">{ord.customer}</td>
-                      <td className="py-2.5 px-3 text-[#334155]">
-                        {formatOrderProductText(ord)}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-[#475569] whitespace-nowrap">
-                        {catCodes}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-right">
-                        {ord.allocatedPalletIds.length}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-right">
-                        {totalWgt !== null ? `${totalWgt.toLocaleString('vi-VN')} kg` : '—'}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
-                        {ord.truck || ord.container || '—'}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
-                        {ord.createdAt}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${badge.cls}`}
-                        >
-                          {badge.label}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setPreviewOrderId(ord.id)}
-                            className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Eye className="w-3 h-3" />
-                            Xem phiếu xuất
-                          </button>
-                          {canCancel && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateOutboundOrder({ ...ord, status: 'cancelled' })
-                              }
-                              className="bg-[#dc2626]/10 hover:bg-[#dc2626] border border-[#dc2626]/40 text-[#b91c1c] hover:text-white px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Ban className="w-3 h-3" />
-                              Hủy lệnh
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-            {filteredHistory.length === 0 && (
-              <div className="p-8 text-center text-xs text-[#64748b]">
-                Không tìm thấy lệnh xuất phù hợp.
+        return (
+          <div className="space-y-5">
+            {/* Pending Accounting Approval Panel */}
+            <div className="bg-white border border-[#fcd34d] rounded-xl shadow-xs p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-[#b45309] inline-flex items-center gap-1.5">
+                  <FileCheck2 className="w-4 h-4" />
+                  Lệnh chờ kế toán duyệt ({awaitingOrders.length})
+                </h3>
+                <span className="text-[11px] text-[#64748b]">
+                  Hàng đã bàn giao lên xe. Tồn kho chỉ trừ và tạo phiếu xuất sau khi kế toán duyệt.
+                </span>
               </div>
-            )}
+
+              {awaitingOrders.length === 0 ? (
+                <div className="py-5 text-center text-xs text-[#64748b] border border-dashed border-[#fde68a] bg-[#fffbeb]/40 rounded-lg">
+                  Hiện không có lệnh xuất nào đang chờ kế toán duyệt.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-[#fde68a]">
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-[#fffbeb] text-[#92400e] border-b border-[#fde68a] text-left">
+                        <th className="py-2 px-3">Mã DO</th>
+                        <th className="py-2 px-3">Khách hàng</th>
+                        <th className="py-2 px-3">Sản phẩm thực xuất</th>
+                        <th className="py-2 px-3 text-right">Số pallet</th>
+                        <th className="py-2 px-3 text-right">Tổng KL (kg)</th>
+                        <th className="py-2 px-3">Xe / Tài xế</th>
+                        <th className="py-2 px-3">Bàn giao lúc</th>
+                        <th className="py-2 px-3">Thao tác</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#fef3c7]">
+                      {awaitingOrders.map((ord) => {
+                        const wgt = getOrderTotalWeight(ord);
+                        return (
+                          <tr key={ord.id} className="hover:bg-[#fffbeb]/50">
+                            <td className="py-2.5 px-3 font-mono-tabular font-semibold text-[#0f766e]">
+                              {ord.doCode}
+                            </td>
+                            <td className="py-2.5 px-3 font-medium text-[#0f172a]">
+                              {ord.customer}
+                            </td>
+                            <td className="py-2.5 px-3 text-[#334155]">
+                              {formatOrderProductText(ord)}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular text-right">
+                              {ord.allocatedPalletIds.length}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular text-right">
+                              {wgt !== null ? `${wgt.toLocaleString('vi-VN')} kg` : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
+                              {[ord.truck || ord.container, ord.driver].filter(Boolean).join(' · ') || '—'}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
+                              {ord.handedOverAt || ord.createdAt}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewOrderId(ord.id)}
+                                  className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  Xem phiếu xuất
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setApprovalOrderId(ord.id);
+                                    setApproverName('');
+                                    setApprovalNoteInput('');
+                                    setApprovalModalErr(null);
+                                  }}
+                                  className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <FileCheck2 className="w-3 h-3" />
+                                  Kế toán duyệt
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Full Outbound History */}
+            <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#0f766e] inline-flex items-center gap-1.5">
+                    <History className="w-4 h-4" />
+                    Bước 6: Lịch sử lệnh xuất &amp; Phiếu bàn giao ({zoneMeta.label})
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 flex-1 max-w-xl justify-end">
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Tìm mã DO, khách hàng, mã pallet..."
+                    className="flex-1 min-w-[200px] bg-[#f8fafc] border border-[#cbd5e1] px-3 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
+                  />
+                  <select
+                    value={historyStatusFilter}
+                    onChange={(e) =>
+                      setHistoryStatusFilter(e.target.value as 'all' | OutboundOrder['status'])
+                    }
+                    className="bg-[#f8fafc] border border-[#cbd5e1] px-3 py-1.5 text-xs text-[#0f172a]"
+                  >
+                    <option value="all">Tất cả trạng thái</option>
+                    <option value="awaiting_approval">Chờ giao hàng</option>
+                    <option value="shipped">Đã giao hàng</option>
+                    <option value="packed">Đã đóng gói</option>
+                    <option value="picking">Đã lấy hàng</option>
+                    <option value="allocated">Đã phân bổ</option>
+                    <option value="draft">Nháp</option>
+                    <option value="cancelled">Đã hủy</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-[#dbe3ec]">
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
+                      <th className="py-2.5 px-3">Mã DO</th>
+                      <th className="py-2.5 px-3">Khách hàng</th>
+                      <th className="py-2.5 px-3">Sản phẩm</th>
+                      <th className="py-2.5 px-3">Phân loại</th>
+                      <th className="py-2.5 px-3 text-right">Số pallet</th>
+                      <th className="py-2.5 px-3 text-right">Tổng KL (kg)</th>
+                      <th className="py-2.5 px-3">Phương tiện / Xe</th>
+                      <th className="py-2.5 px-3">Thời gian</th>
+                      <th className="py-2.5 px-3">Trạng thái</th>
+                      <th className="py-2.5 px-3">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#e2e8f0]">
+                    {filteredHistory.map((ord) => {
+                      const badge = STATUS_BADGE[ord.status];
+                      const totalWgt = getOrderTotalWeight(ord);
+                      const catCodes = getOrderCategoryCodes(ord);
+                      const canCancel =
+                        ord.pickedPalletIds.length === 0 &&
+                        ord.status !== 'awaiting_approval' &&
+                        ord.status !== 'shipped' &&
+                        ord.status !== 'cancelled';
+                      return (
+                        <tr key={ord.id} className="hover:bg-[#f8fafc]">
+                          <td className="py-2.5 px-3 font-mono-tabular font-semibold text-[#0f766e]">
+                            {ord.doCode}
+                          </td>
+                          <td className="py-2.5 px-3 text-[#0f172a] font-medium">{ord.customer}</td>
+                          <td className="py-2.5 px-3 text-[#334155]">
+                            {formatOrderProductText(ord)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-[#475569] whitespace-nowrap">
+                            {catCodes}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-right">
+                            {ord.allocatedPalletIds.length}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-right">
+                            {totalWgt !== null ? `${totalWgt.toLocaleString('vi-VN')} kg` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
+                            {ord.truck || ord.container || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-tabular text-[#475569]">
+                            {ord.createdAt}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap inline-block ${badge.cls}`}
+                            >
+                              {badge.label}
+                            </span>
+                            {ord.status === 'shipped' && ord.approvedBy && (
+                              <div className="text-[10px] text-[#15803d] mt-0.5 font-mono-tabular whitespace-nowrap">
+                                Duyệt bởi {ord.approvedBy}
+                                {ord.approvedAt ? ` lúc ${ord.approvedAt}` : ''}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewOrderId(ord.id)}
+                                className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                Xem phiếu xuất
+                              </button>
+                              {ord.status === 'awaiting_approval' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setApprovalOrderId(ord.id);
+                                    setApproverName('');
+                                    setApprovalNoteInput('');
+                                    setApprovalModalErr(null);
+                                  }}
+                                  className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <FileCheck2 className="w-3 h-3" />
+                                  Kế toán duyệt
+                                </button>
+                              )}
+                              {canCancel && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateOutboundOrder({ ...ord, status: 'cancelled' })
+                                  }
+                                  className="bg-[#dc2626]/10 hover:bg-[#dc2626] border border-[#dc2626]/40 text-[#b91c1c] hover:text-white px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Ban className="w-3 h-3" />
+                                  Hủy lệnh
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {filteredHistory.length === 0 && (
+                  <div className="p-8 text-center text-xs text-[#64748b]">
+                    Không tìm thấy lệnh xuất phù hợp.
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Outbound Slip Preview Modal */}
       {previewOrder && (
@@ -2969,12 +3244,25 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
             className="bg-white border border-[#dbe3ec] rounded-xl shadow-lg max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-[#e2e8f0] pb-3">
+            <div className="flex items-center justify-between border-b border-[#e2e8f0] pb-3 gap-3">
               <div>
-                <h4 className="text-base font-semibold text-[#0f172a] font-mono-tabular">
-                  Phiếu xuất kho — {previewOrder.doCode}
-                </h4>
-                <div className="text-xs text-[#64748b]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-base font-semibold text-[#0f172a] font-mono-tabular">
+                    Phiếu xuất kho — {previewOrder.doCode}
+                  </h4>
+                  {previewOrder.status === 'awaiting_approval' && (
+                    <span className="text-[10px] font-bold tracking-wide px-2 py-0.5 rounded border bg-[#fef3c7] text-[#b45309] border-[#fcd34d]">
+                      CHỜ KẾ TOÁN DUYỆT
+                    </span>
+                  )}
+                  {previewOrder.status === 'shipped' && (
+                    <span className="text-[10px] font-bold tracking-wide px-2 py-0.5 rounded border bg-[#dcfce7] text-[#15803d] border-[#86efac]">
+                      ĐÃ DUYỆT ({previewOrder.approvedBy || 'Kế toán'}
+                      {previewOrder.approvedAt ? ` · ${previewOrder.approvedAt}` : ''})
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-[#64748b] mt-0.5">
                   {zoneMeta.label} ({previewOrder.strategy}) · Tạo lúc {previewOrder.createdAt}
                 </div>
               </div>
@@ -3036,7 +3324,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
 
             <div className="space-y-1.5">
               <div className="text-xs font-semibold text-[#0f766e]">
-                {previewOrder.status === 'shipped'
+                {previewOrder.status === 'shipped' || previewOrder.status === 'awaiting_approval'
                   ? 'Sản phẩm thực giao'
                   : 'Sản phẩm đặt xuất'}
               </div>
@@ -3126,6 +3414,148 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
           </div>
         </div>
       )}
+
+      {/* Accounting Approval Modal */}
+      {(() => {
+        const approvalOrder = approvalOrderId
+          ? outboundOrders.find((o) => o.id === approvalOrderId) || null
+          : null;
+        if (!approvalOrder) return null;
+        const wgt = getOrderTotalWeight(approvalOrder);
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+            onClick={() => setApprovalOrderId(null)}
+          >
+            <div
+              className="bg-white border border-[#dbe3ec] rounded-xl shadow-lg max-w-lg w-full p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-[#e2e8f0] pb-3">
+                <div>
+                  <h4 className="text-base font-semibold text-[#0f172a] font-mono-tabular">
+                    Kế toán duyệt xuất kho — {approvalOrder.doCode}
+                  </h4>
+                  <div className="text-xs text-[#64748b]">
+                    {zoneMeta.label} ({approvalOrder.strategy}) · Bàn giao lúc{' '}
+                    {approvalOrder.handedOverAt || approvalOrder.createdAt}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setApprovalOrderId(null)}
+                  className="p-1.5 text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="bg-[#f8fafc] border border-[#dbe3ec] rounded-lg p-3 text-xs space-y-1.5">
+                <div>
+                  Khách hàng: <b className="text-[#0f172a]">{approvalOrder.customer}</b>
+                </div>
+                <div>
+                  Sản phẩm thực giao:{' '}
+                  <b className="text-[#0f766e]">{formatOrderProductText(approvalOrder)}</b>
+                </div>
+                <div className="font-mono-tabular text-[#475569]">
+                  Số pallet: <b>{approvalOrder.allocatedPalletIds.length}</b> · Tổng KL:{' '}
+                  <b>{wgt !== null ? `${wgt.toLocaleString('vi-VN')} kg` : '—'}</b>
+                </div>
+                <div className="font-mono-tabular text-[#475569]">
+                  Xe / Tài xế:{' '}
+                  <b>
+                    {[approvalOrder.truck || approvalOrder.container, approvalOrder.driver]
+                      .filter(Boolean)
+                      .join(' · ') || '—'}
+                  </b>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                    Tên kế toán duyệt <span className="text-[#dc2626]">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={approverName}
+                    onChange={(e) => {
+                      setApproverName(e.target.value);
+                      setApprovalModalErr(null);
+                    }}
+                    placeholder="Nhập họ tên kế toán duyệt..."
+                    className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-3 py-2 text-xs text-[#0f172a]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                    Ghi chú duyệt / Lý do từ chối
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={approvalNoteInput}
+                    onChange={(e) => {
+                      setApprovalNoteInput(e.target.value);
+                      setApprovalModalErr(null);
+                    }}
+                    placeholder="Ghi chú chứng từ (hoặc nhập lý do nếu từ chối trả lại)..."
+                    className="w-full bg-[#f8fafc] border border-[#cbd5e1] px-3 py-2 text-xs text-[#0f172a]"
+                  />
+                </div>
+              </div>
+
+              {approvalModalErr && (
+                <div className="text-xs px-3 py-2 rounded border bg-[#fef2f2] border-[#fecaca] text-[#b91c1c]">
+                  {approvalModalErr}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#e2e8f0]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!approvalNoteInput.trim()) {
+                      setApprovalModalErr('Vui lòng nhập lý do từ chối để trả lại lệnh về Bước 5.');
+                      return;
+                    }
+                    onRejectOutboundOrder(approvalOrder.id, approvalNoteInput.trim());
+                    setApprovalOrderId(null);
+                    setApproverName('');
+                    setApprovalNoteInput('');
+                    setApprovalModalErr(null);
+                  }}
+                  className="bg-[#dc2626]/10 hover:bg-[#dc2626] border border-[#dc2626]/40 text-[#b91c1c] hover:text-white font-semibold px-3.5 py-2 text-xs cursor-pointer"
+                >
+                  Từ chối / Trả lại
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!approverName.trim()) {
+                      setApprovalModalErr('Vui lòng nhập tên kế toán duyệt trước khi xác nhận.');
+                      return;
+                    }
+                    onApproveOutboundOrder(
+                      approvalOrder.id,
+                      approverName.trim(),
+                      approvalNoteInput.trim() || undefined
+                    );
+                    setApprovalOrderId(null);
+                    setApproverName('');
+                    setApprovalNoteInput('');
+                    setApprovalModalErr(null);
+                  }}
+                  className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-4 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileCheck2 className="w-3.5 h-3.5" />
+                  Duyệt giao hàng
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -64,13 +64,15 @@ export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
   const st = palletStatus(pallet);
   const sIdx = slotAssignments.get(pallet.id);
   const slotStr =
-    !st.out && typeof sIdx === 'number' && layout.total > 0
+    st.out
+      ? 'Đã xuất kho'
+      : pallet.staged
+      ? `Ở bãi xuất (chờ giao · ${pallet.staged.doCode})`
+      : typeof sIdx === 'number' && layout.total > 0
       ? (() => {
           const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
           return locLabel(row, col, lvl, zoneId);
         })()
-      : st.out
-      ? 'Đã xuất kho'
       : 'Chưa xếp kệ';
 
   return (
@@ -97,7 +99,7 @@ export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {!st.out && (
+            {!st.out && !pallet.staged && (
               <button
                 type="button"
                 onClick={() => {
@@ -216,9 +218,10 @@ export const PalletDetailModal: React.FC<PalletDetailModalProps> = ({
               {pallet.qcInspector ? ` · ${pallet.qcInspector}` : ''}
             </div>
             <div>
-              Ngày SX / Vào / Hạn SD:{' '}
+              {pallet.expiry ? 'Ngày SX / Vào / Hạn SD:' : 'Ngày SX / Vào:'}{' '}
               <b className="text-[#0f172a] font-mono-tabular">
-                {fmtDate(pallet.mfgDate)} · {fmtDate(pallet.dateIn)} · {fmtDate(pallet.expiry)}
+                {fmtDate(pallet.mfgDate)} · {fmtDate(pallet.dateIn)}
+                {pallet.expiry ? ` · ${fmtDate(pallet.expiry)}` : ''}
               </b>
             </div>
             <div>

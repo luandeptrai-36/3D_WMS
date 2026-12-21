@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AsnRecord,
   CycleCountTask,
+  IoPalletSummary,
   IoRecord,
   MovementLogEntry,
   OutboundOrder,
@@ -365,7 +366,12 @@ export default function App() {
   const reservedPalletDoMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const ord of outboundOrders) {
-      if (ord.status === 'allocated' || ord.status === 'picking' || ord.status === 'packed') {
+      if (
+        ord.status === 'allocated' ||
+        ord.status === 'picking' ||
+        ord.status === 'packed' ||
+        ord.status === 'awaiting_approval'
+      ) {
         for (const pid of ord.allocatedPalletIds) {
           if (!map.has(pid)) map.set(pid, ord.doCode);
         }
@@ -542,6 +548,212 @@ export default function App() {
     ]);
   }, []);
 
+  const applyOutboundPickToPalletsAndOrder = useCallback(
+    (
+      orderId: string,
+      palletId: string,
+      requestedPickQty?: number,
+      fromSlotOverride?: number | null,
+      actor = 'Xe nâng 3D'
+    ) => {
+      const zStore = zonesRef.current[zoneId];
+      const targetOrder = zStore.outboundOrders.find((o) => o.id === orderId);
+      const sourcePallet = zStore.pallets.find((p) => p.id === palletId);
+      const currentAssigns = resolveSlotAssignments(zStore.pallets, layout.total);
+      const effectiveFromSlot =
+        typeof fromSlotOverride === 'number'
+          ? fromSlotOverride
+          : currentAssigns.get(palletId) ?? sourcePallet?.slotIndex ?? null;
+      const fromLoc =
+        typeof effectiveFromSlot === 'number' && layout.total > 0
+          ? (() => {
+              const { row, col, lvl } = slotIndexToRCL(effectiveFromSlot, layout);
+              return locLabel(row, col, lvl, zoneId);
+            })()
+          : 'Kệ kho';
+
+      if (!sourcePallet || sourcePallet.dateOut || sourcePallet.staged) {
+        return {
+          updatedTargetOrder: targetOrder,
+          stagedPallet: sourcePallet,
+          fromLoc,
+          isPartial: false,
+          remainingQty: sourcePallet?.qty ?? 0,
+        };
+      }
+
+      const rawPickQty = requestedPickQty ?? targetOrder?.pickQtyByPallet?.[sourcePallet.id] ?? sourcePallet.qty;
+      const effPickQty = Math.max(1, Math.min(sourcePallet.qty || 1, Math.round(rawPickQty)));
+      const nowStr = nowLocalISO().replace('T', ' ');
+      const stagedInfo = {
+        orderId,
+        doCode: targetOrder?.doCode || '',
+        at: nowStr,
+      };
+
+      const isPartial = effPickQty < sourcePallet.qty;
+      let nextPallets: PalletRecord[];
+      let stagedPalletId = sourcePallet.id;
+      let stagedPallet: PalletRecord;
+      let remainingQty = 0;
+
+      if (!isPartial) {
+        const stageLog: MovementLogEntry = {
+          id: `mv_${Date.now()}_stg`,
+          time: nowStr,
+          action: 'STAGING',
+          fromLoc,
+          toLoc: 'Bãi xuất (Chờ giao)',
+          actor,
+          note: `Lấy nguyên pallet (${sourcePallet.qty} ${sourcePallet.unit}) ra bãi xuất theo ${targetOrder?.doCode || ''}`,
+        };
+        stagedPallet = {
+          ...sourcePallet,
+          dateOut: '',
+          slotIndex: undefined,
+          slotLocked: false,
+          staged: stagedInfo,
+          movementHistory: [...(sourcePallet.movementHistory || []), stageLog],
+        };
+        nextPallets = zStore.pallets.map((p) => (p.id === sourcePallet.id ? stagedPallet : p));
+      } else {
+        const gPrefix = `${sourcePallet.code}-G`;
+        let maxG = 0;
+        for (const p of zStore.pallets) {
+          if (p.code.startsWith(gPrefix)) {
+            const n = parseInt(p.code.slice(gPrefix.length), 10);
+            if (Number.isFinite(n) && n > maxG) maxG = n;
+          }
+        }
+        const gNum = maxG + 1;
+        const childCode = `${sourcePallet.code}-G${gNum}`;
+        const childLpn = `${sourcePallet.lpnCode || sourcePallet.code}-G${gNum}`;
+        const childId = `pal_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        remainingQty = sourcePallet.qty - effPickQty;
+
+        const parentLog: MovementLogEntry = {
+          id: `mv_${Date.now()}_part`,
+          time: nowStr,
+          action: 'STAGING',
+          fromLoc,
+          toLoc: fromLoc,
+          actor,
+          note: `Xuất một phần ${effPickQty}/${sourcePallet.qty} ${sourcePallet.unit} theo ${targetOrder?.doCode || ''}, còn ${remainingQty} ${sourcePallet.unit}`,
+        };
+        const childLog: MovementLogEntry = {
+          id: `mv_${Date.now()}_child`,
+          time: nowStr,
+          action: 'STAGING',
+          fromLoc,
+          toLoc: 'Bãi xuất (Chờ giao)',
+          actor,
+          note: `Tách từ ${sourcePallet.code}`,
+        };
+
+        stagedPalletId = childId;
+        stagedPallet = {
+          ...sourcePallet,
+          id: childId,
+          code: childCode,
+          lpnCode: childLpn,
+          parentBatch: sourcePallet.parentBatch || sourcePallet.code,
+          batchIndex: undefined,
+          qty: effPickQty,
+          dateOut: '',
+          slotIndex: undefined,
+          slotLocked: false,
+          staged: stagedInfo,
+          putAwayVerified: true,
+          movementHistory: [childLog],
+        };
+
+        const preservedSlot =
+          typeof effectiveFromSlot === 'number' ? effectiveFromSlot : sourcePallet.slotIndex;
+        nextPallets = [
+          ...zStore.pallets.map((p) =>
+            p.id === sourcePallet.id
+              ? {
+                  ...p,
+                  qty: remainingQty,
+                  slotIndex: preservedSlot,
+                  movementHistory: [...(p.movementHistory || []), parentLog],
+                }
+              : p
+          ),
+          stagedPallet,
+        ];
+      }
+
+      const nextOrders = zStore.outboundOrders.map((ord) => {
+        if (ord.id !== orderId) return ord;
+        const replaceId = (list: string[]) => {
+          const mapped = list.map((id) => (id === sourcePallet.id ? stagedPalletId : id));
+          return Array.from(new Set(mapped));
+        };
+        const nextAllocated = replaceId(ord.allocatedPalletIds);
+        const nextPickedBase = ord.pickedPalletIds.includes(sourcePallet.id)
+          ? replaceId(ord.pickedPalletIds)
+          : ord.pickedPalletIds.includes(stagedPalletId)
+          ? ord.pickedPalletIds
+          : [...ord.pickedPalletIds, stagedPalletId];
+        const nextPacked = replaceId(ord.packedPalletIds);
+        const nextPickQtyByPallet = { ...(ord.pickQtyByPallet || {}) };
+        if (isPartial) {
+          delete nextPickQtyByPallet[sourcePallet.id];
+        }
+        nextPickQtyByPallet[stagedPalletId] = effPickQty;
+
+        let nextPackDetails = ord.packDetails;
+        if (isPartial && ord.packDetails?.[sourcePallet.id]) {
+          nextPackDetails = { ...ord.packDetails };
+          nextPackDetails[stagedPalletId] = {
+            ...ord.packDetails[sourcePallet.id],
+            palletId: stagedPalletId,
+          };
+          delete nextPackDetails[sourcePallet.id];
+        }
+
+        const allPicked =
+          nextAllocated.length > 0 && nextAllocated.every((id) => nextPickedBase.includes(id));
+        const nextStatus =
+          (ord.status === 'allocated' || ord.status === 'picking') && allPicked
+            ? ('picking' as const)
+            : ord.status;
+
+        return {
+          ...ord,
+          allocatedPalletIds: nextAllocated,
+          pickQtyByPallet: nextPickQtyByPallet,
+          pickedPalletIds: nextPickedBase,
+          packedPalletIds: nextPacked,
+          packDetails: nextPackDetails,
+          status: nextStatus,
+        };
+      });
+
+      const updatedTargetOrder = nextOrders.find((o) => o.id === orderId);
+      const nextAll = {
+        ...zonesRef.current,
+        [zoneId]: {
+          ...zStore,
+          pallets: nextPallets,
+          outboundOrders: nextOrders,
+        },
+      };
+      zonesRef.current = nextAll;
+      setZones(nextAll);
+
+      return {
+        updatedTargetOrder,
+        stagedPallet,
+        fromLoc,
+        isPartial,
+        remainingQty,
+      };
+    },
+    [zoneId, layout]
+  );
+
   const handleCompleteMove = useCallback(
     (cmd: PalletMoveCommand) => {
       const remainingQueue = moveQueueRef.current.filter((item) => item.id !== cmd.id);
@@ -558,6 +770,62 @@ export default function App() {
       const currentPallets = zonesRef.current[zoneId].pallets;
 
       if (cmd.kind === 'outbound') {
+        if (cmd.source === 'outbound_pick' && cmd.orderId) {
+          const {
+            updatedTargetOrder,
+            stagedPallet,
+            fromLoc,
+            isPartial,
+            remainingQty,
+          } = applyOutboundPickToPalletsAndOrder(
+            cmd.orderId,
+            cmd.palletId,
+            cmd.pickQty,
+            cmd.fromSlot,
+            'Xe nâng 3D'
+          );
+
+          if (activeTabRef.current === 'warehouse') {
+            const hasRemainingOutboundPick = remainingQueue.some(
+              (m) => m.kind === 'outbound' && m.source === 'outbound_pick'
+            );
+            if (!hasRemainingOutboundPick) {
+              const allPicked =
+                !!updatedTargetOrder &&
+                updatedTargetOrder.allocatedPalletIds.length > 0 &&
+                updatedTargetOrder.allocatedPalletIds.every((id) =>
+                  updatedTargetOrder!.pickedPalletIds.includes(id)
+                );
+              const remainingCount = updatedTargetOrder
+                ? updatedTargetOrder.allocatedPalletIds.filter(
+                    (id) => !updatedTargetOrder!.pickedPalletIds.includes(id)
+                  ).length
+                : 0;
+              const pickedLabel = stagedPallet
+                ? isPartial
+                  ? `${stagedPallet.code} (${stagedPallet.qty} ${stagedPallet.unit}, còn ${remainingQty} ${stagedPallet.unit} trên kệ)`
+                  : stagedPallet.code
+                : cmd.palletCode;
+              const returnText = updatedTargetOrder
+                ? allPicked
+                  ? `Xe nâng 3D đã lấy xong toàn bộ pallet của lệnh ${updatedTargetOrder.doCode} ra bãi xuất. Đã sẵn sàng sang bước Kiểm & đóng gói.`
+                  : `Đã lấy ${pickedLabel} từ ${fromLoc} ra bãi xuất (${updatedTargetOrder.doCode}, còn ${remainingCount} pallet).`
+                : `Đã lấy ${pickedLabel} từ ${fromLoc} ra bãi xuất.`;
+              if (outboundReturnTimerRef.current !== null) {
+                window.clearTimeout(outboundReturnTimerRef.current);
+              }
+              outboundReturnTimerRef.current = window.setTimeout(() => {
+                outboundReturnTimerRef.current = null;
+                if (activeTabRef.current !== 'warehouse') return;
+                setOutboundReturnNotice({ id: cmd.id, text: returnText });
+                setOutboundSubTab('picking');
+                setActiveTab('outbound');
+              }, 800);
+            }
+          }
+          return;
+        }
+
         const outDate = todayISO();
         const outLog: MovementLogEntry = {
           id: `mv_${Date.now()}`,
@@ -566,10 +834,7 @@ export default function App() {
           fromLoc: slotToLabel(cmd.fromSlot),
           toLoc: 'Xe tải xuất kho (3D)',
           actor: 'Xe nâng 3D & Xe tải',
-          note:
-            cmd.source === 'outbound_pick' && cmd.orderId
-              ? 'Xe nâng 3D lấy hàng ra cửa xuất theo lệnh xuất kho'
-              : 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
+          note: 'Xuất kho lên xe tải hoàn tất trên sơ đồ 3D',
         };
         const afterOut = currentPallets.map((p) =>
           p.id === cmd.palletId
@@ -582,74 +847,7 @@ export default function App() {
             : p
         );
 
-        let updatedTargetOrder: OutboundOrder | undefined;
-        if (cmd.source === 'outbound_pick' && cmd.orderId) {
-          const prevOrders = zonesRef.current[zoneId].outboundOrders;
-          const nextOrders = prevOrders.map((ord) => {
-            if (ord.id !== cmd.orderId) return ord;
-            const nextPicked = ord.pickedPalletIds.includes(cmd.palletId)
-              ? ord.pickedPalletIds
-              : [...ord.pickedPalletIds, cmd.palletId];
-            const allPicked =
-              ord.allocatedPalletIds.length > 0 &&
-              ord.allocatedPalletIds.every((id) => nextPicked.includes(id));
-            const nextStatus =
-              ord.status === 'allocated' && allPicked ? ('picking' as const) : ord.status;
-            return {
-              ...ord,
-              pickedPalletIds: nextPicked,
-              status: nextStatus,
-            };
-          });
-          updatedTargetOrder = nextOrders.find((ord) => ord.id === cmd.orderId);
-          zonesRef.current = {
-            ...zonesRef.current,
-            [zoneId]: {
-              ...zonesRef.current[zoneId],
-              outboundOrders: nextOrders,
-            },
-          };
-        }
-
         syncZoneLayout(zoneId, { basePallets: afterOut });
-
-        if (
-          cmd.source === 'outbound_pick' &&
-          activeTabRef.current === 'warehouse'
-        ) {
-          const hasRemainingOutboundPick = remainingQueue.some(
-            (m) => m.kind === 'outbound' && m.source === 'outbound_pick'
-          );
-          if (!hasRemainingOutboundPick) {
-            const fromLbl = slotToLabel(cmd.fromSlot);
-            const allPicked =
-              !!updatedTargetOrder &&
-              updatedTargetOrder.allocatedPalletIds.length > 0 &&
-              updatedTargetOrder.allocatedPalletIds.every((id) =>
-                updatedTargetOrder!.pickedPalletIds.includes(id)
-              );
-            const remainingCount = updatedTargetOrder
-              ? updatedTargetOrder.allocatedPalletIds.filter(
-                  (id) => !updatedTargetOrder!.pickedPalletIds.includes(id)
-                ).length
-              : 0;
-            const returnText = updatedTargetOrder
-              ? allPicked
-                ? `Xe nâng 3D đã lấy xong toàn bộ pallet của lệnh ${updatedTargetOrder.doCode}. Đã sẵn sàng sang bước Kiểm & đóng gói.`
-                : `Đã lấy ${cmd.palletCode} từ ${fromLbl} ra cửa xuất (${updatedTargetOrder.doCode}, còn ${remainingCount} pallet).`
-              : `Đã lấy ${cmd.palletCode} từ ${fromLbl} ra cửa xuất.`;
-            if (outboundReturnTimerRef.current !== null) {
-              window.clearTimeout(outboundReturnTimerRef.current);
-            }
-            outboundReturnTimerRef.current = window.setTimeout(() => {
-              outboundReturnTimerRef.current = null;
-              if (activeTabRef.current !== 'warehouse') return;
-              setOutboundReturnNotice({ id: cmd.id, text: returnText });
-              setOutboundSubTab('picking');
-              setActiveTab('outbound');
-            }, 800);
-          }
-        }
         return;
       }
 
@@ -724,7 +922,7 @@ export default function App() {
         }, 800);
       }
     },
-    [layout, zoneId, setPallets, syncZoneLayout]
+    [layout, zoneId, setPallets, syncZoneLayout, applyOutboundPickToPalletsAndOrder]
   );
 
   const handleInstantRelocate = useCallback(
@@ -1467,7 +1665,9 @@ export default function App() {
 
   const handleDispatchOutboundPick = (orderId: string, palletIds: string[]) => {
     if (palletIds.length === 0) return;
-    const currentPallets = zonesRef.current[zoneId].pallets;
+    const zStore = zonesRef.current[zoneId];
+    const currentPallets = zStore.pallets;
+    const targetOrder = zStore.outboundOrders.find((o) => o.id === orderId);
     const currentAssigns = resolveSlotAssignments(currentPallets, layout.total);
     const busyIds = new Set(
       moveQueueRef.current
@@ -1479,13 +1679,15 @@ export default function App() {
     for (const pid of palletIds) {
       if (busyIds.has(pid)) continue;
       const pal = currentPallets.find((p) => p.id === pid);
-      if (!pal || palletStatus(pal).out) continue;
+      if (!pal || palletStatus(pal).out || pal.staged) continue;
       const sIdx = currentAssigns.get(pid);
       if (typeof sIdx !== 'number') continue;
+      const pickQty = targetOrder?.pickQtyByPallet?.[pid] ?? pal.qty;
       cmds.push({
         kind: 'outbound',
         source: 'outbound_pick',
         orderId,
+        pickQty,
         palletId: pal.id,
         palletCode: pal.code,
         palletName: pal.name,
@@ -1512,37 +1714,141 @@ export default function App() {
     setActiveTab('warehouse');
   };
 
-  const handleShipOutboundOrder = (shippedOrder: OutboundOrder, ioRecord: IoRecord) => {
+  const handleManualPickOutboundPallet = useCallback(
+    (orderId: string, palletId: string) => {
+      return applyOutboundPickToPalletsAndOrder(
+        orderId,
+        palletId,
+        undefined,
+        undefined,
+        'Thủ kho (PDA 2 lớp)'
+      );
+    },
+    [applyOutboundPickToPalletsAndOrder]
+  );
+
+  const handleHandoverOutboundOrder = (handoverOrder: OutboundOrder) => {
     const zStore = zonesRef.current[zoneId];
     const nextOrders = zStore.outboundOrders.map((o) =>
-      o.id === shippedOrder.id ? shippedOrder : o
+      o.id === handoverOrder.id ? handoverOrder : o
+    );
+    const nextAll = {
+      ...zonesRef.current,
+      [zoneId]: {
+        ...zStore,
+        outboundOrders: nextOrders,
+      },
+    };
+    zonesRef.current = nextAll;
+    setZones(nextAll);
+  };
+
+  const handleApproveOutboundOrder = (
+    orderId: string,
+    approverName: string,
+    approvalNote?: string
+  ) => {
+    const zStore = zonesRef.current[zoneId];
+    const ord = zStore.outboundOrders.find((o) => o.id === orderId);
+    if (!ord || ord.status !== 'awaiting_approval') return;
+
+    const nowStr = nowLocalISO().replace('T', ' ');
+    const outDate = todayISO();
+    const packedIds =
+      ord.packedPalletIds.length > 0 ? ord.packedPalletIds : ord.allocatedPalletIds;
+    const orderPallets = packedIds
+      .map((id) => zStore.pallets.find((p) => p.id === id))
+      .filter((p): p is PalletRecord => Boolean(p));
+
+    const palletsInfo: IoPalletSummary[] = orderPallets.map((p) => {
+      const packInfo = ord.packDetails?.[p.id];
+      const effQty = packInfo ? packInfo.actualQty : p.qty;
+      return {
+        code: p.code,
+        name: p.name,
+        qty: effQty,
+        unit: p.unit,
+        lotNumber: p.lotNumber,
+        lpnCode: p.lpnCode,
+        expiry: p.expiry,
+        abcClass: abcResult.classMap.get(p.id),
+      };
+    });
+
+    const totalVal = orderPallets.reduce((sum, p) => {
+      const packInfo = ord.packDetails?.[p.id];
+      const effQty = packInfo ? packInfo.actualQty : p.qty;
+      return sum + effQty * (p.price || 0);
+    }, 0);
+
+    const totalWgt = orderPallets.reduce((sum, p) => {
+      const packInfo = ord.packDetails?.[p.id];
+      if (packInfo && Number.isFinite(packInfo.actualWeight)) return sum + packInfo.actualWeight;
+      return sum + (p.qty || 0) * (p.unitWeight || 0);
+    }, 0);
+
+    const recordId = `io_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const ioRecord: IoRecord = {
+      id: recordId,
+      type: 'out',
+      strategy: ord.strategy,
+      contType: ord.contType || '',
+      truck: ord.truck || '',
+      cont: ord.container || '',
+      seal: ord.seal || '',
+      person: ord.driver || '',
+      cccd: ord.cccd || '',
+      time: nowLocalISO(),
+      note: [
+        `Lệnh ${ord.doCode} · KH: ${ord.customer}`,
+        `Kế toán duyệt: ${approverName}`,
+        approvalNote?.trim(),
+      ]
+        .filter(Boolean)
+        .join(' — '),
+      palletsInfo,
+      totalPallets: orderPallets.length,
+      totalVal,
+      totalWgt,
+      signature: ord.signature ?? null,
+      photos: ord.photos || [],
+    };
+
+    const approvedOrder: OutboundOrder = {
+      ...ord,
+      status: 'shipped',
+      approvedBy: approverName,
+      approvedAt: nowStr,
+      approvalNote: approvalNote?.trim() || undefined,
+      rejectReason: undefined,
+      ioRecordId: recordId,
+    };
+
+    const nextOrders = zStore.outboundOrders.map((o) =>
+      o.id === ord.id ? approvedOrder : o
     );
     const nextIo = [...zStore.ioRecords, ioRecord];
 
-    const shippedSet = new Set(
-      shippedOrder.packedPalletIds.length > 0
-        ? shippedOrder.packedPalletIds
-        : shippedOrder.allocatedPalletIds
-    );
+    const shippedSet = new Set(packedIds);
     const currentAssigns = resolveSlotAssignments(zStore.pallets, layout.total);
-    const outDate = ioRecord.time ? ioRecord.time.slice(0, 10) : todayISO();
-    const nowStr = nowLocalISO().replace('T', ' ');
 
     let needPalletSync = false;
     const afterOut = zStore.pallets.map((p) => {
       if (!shippedSet.has(p.id) || palletStatus(p).out) return p;
       needPalletSync = true;
       const sIdx = currentAssigns.get(p.id);
-      const fromLoc =
-        typeof sIdx === 'number' && layout.total > 0
-          ? (() => {
-              const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-              return locLabel(row, col, lvl, zoneId);
-            })()
-          : 'Kệ kho';
+      const fromLoc = p.staged
+        ? 'Bãi xuất (OUT)'
+        : typeof sIdx === 'number' && layout.total > 0
+        ? (() => {
+            const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
+            return locLabel(row, col, lvl, zoneId);
+          })()
+        : 'Kệ kho';
       return {
         ...p,
         dateOut: outDate,
+        staged: undefined,
         slotLocked: false,
         movementHistory: [
           ...(p.movementHistory || []),
@@ -1551,9 +1857,9 @@ export default function App() {
             time: nowStr,
             action: 'OUTBOUND' as const,
             fromLoc,
-            toLoc: `Xe ${ioRecord.truck || ioRecord.cont || 'Giao hàng'} (${shippedOrder.doCode})`,
-            actor: ioRecord.person || 'Thủ kho',
-            note: `Xuất kho theo lệnh ${shippedOrder.doCode} (${zoneMeta.rule})`,
+            toLoc: `Xe ${ioRecord.truck || ioRecord.cont || 'Giao hàng'} (${ord.doCode})`,
+            actor: `${ioRecord.person || 'Thủ kho'} (Duyệt: ${approverName})`,
+            note: `Xuất kho theo lệnh ${ord.doCode} (${zoneMeta.rule})${approvalNote?.trim() ? ` · ${approvalNote.trim()}` : ''}`,
           },
         ],
       };
@@ -1575,6 +1881,28 @@ export default function App() {
     }
   };
 
+  const handleRejectOutboundOrder = (orderId: string, rejectReason: string) => {
+    const zStore = zonesRef.current[zoneId];
+    const nextOrders = zStore.outboundOrders.map((o) =>
+      o.id === orderId
+        ? {
+            ...o,
+            status: 'packed' as const,
+            rejectReason: rejectReason.trim(),
+          }
+        : o
+    );
+    const nextAll = {
+      ...zonesRef.current,
+      [zoneId]: {
+        ...zStore,
+        outboundOrders: nextOrders,
+      },
+    };
+    zonesRef.current = nextAll;
+    setZones(nextAll);
+  };
+
   const handleLocateIn3D = (palletId: string) => {
     const sIdx = slotAssignments.get(palletId);
     const pal = pallets.find((p) => p.id === palletId);
@@ -1589,7 +1917,7 @@ export default function App() {
   };
 
   // Calculations for bottom KPI & Fill Bar
-  const inStockCount = pallets.filter((p) => !palletStatus(p).out).length;
+  const inStockCount = pallets.filter((p) => !palletStatus(p).out && !p.staged).length;
   const capacity = layout.total;
   const fillRatio = capacity > 0 ? (inStockCount / capacity) * 100 : 0;
   const totalCapWeight = capacity * params.wgtPerPallet;
@@ -1944,7 +2272,10 @@ export default function App() {
           onClearOutboundReturnNotice={clearOutboundReturnNotice}
           onAddOutboundOrder={handleAddOutboundOrder}
           onUpdateOutboundOrder={handleUpdateOutboundOrder}
-          onShipOutboundOrder={handleShipOutboundOrder}
+          onHandoverOutboundOrder={handleHandoverOutboundOrder}
+          onApproveOutboundOrder={handleApproveOutboundOrder}
+          onRejectOutboundOrder={handleRejectOutboundOrder}
+          onManualPickOutboundPallet={handleManualPickOutboundPallet}
           onDispatchOutboundPick={handleDispatchOutboundPick}
           onLocateIn3D={handleLocateIn3D}
           onOpenImage={(src) => setLightboxSrc(src)}

@@ -147,6 +147,19 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
         setFoundPallet({ pallet: matched, locStr: 'Đã xuất', slotIdx: null });
         return;
       }
+      if (matched.staged) {
+        onHighlightSlot(null, null, null);
+        setSearchMsg({
+          text: `Pallet ${matched.code} đang ở bãi xuất (${matched.staged.doCode}, chờ kế toán duyệt).`,
+          kind: 'ok',
+        });
+        setFoundPallet({
+          pallet: matched,
+          locStr: `Ở bãi xuất (${matched.staged.doCode})`,
+          slotIdx: null,
+        });
+        return;
+      }
       const sIdx = slotAssignments.get(matched.id) ?? null;
       if (sIdx === null) {
         onHighlightSlot(null, null, null);
@@ -167,7 +180,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
       const { row, col, lvl } = slotIndexToRCL(locIdx, layout);
       const lbl = locLabel(row, col, lvl, zoneId);
       const occupant = pallets.find(
-        (p) => !palletStatus(p).out && slotAssignments.get(p.id) === locIdx
+        (p) => !palletStatus(p).out && !p.staged && slotAssignments.get(p.id) === locIdx
       );
       onHighlightSlot(locIdx, occupant ? `${occupant.code} · ${lbl}` : lbl, occupant?.id ?? null);
       if (occupant) {

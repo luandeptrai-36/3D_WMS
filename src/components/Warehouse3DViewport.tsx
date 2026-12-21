@@ -118,7 +118,7 @@ interface Waypoint {
   yaw: number;
   forkY: number;
   truckPos?: THREE.Vector3;
-  action?: 'attach' | 'detach' | 'detach_to_truck' | 'none';
+  action?: 'attach' | 'detach' | 'detach_to_truck' | 'detach_to_dock' | 'none';
   phaseLabel?: string;
   actorFork?: ForkliftRig;
 }
@@ -1031,7 +1031,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       // Build reverse map slotIndex -> PalletRecord
       occupiedSlotToPallet = new Map<number, PalletRecord>();
       for (const pal of plist) {
-        if (palletStatus(pal).out) continue;
+        if (palletStatus(pal).out || pal.staged) continue;
         const sIdx = assigns.get(pal.id);
         if (typeof sIdx === 'number' && sIdx >= 0 && sIdx < instCount) {
           occupiedSlotToPallet.set(sIdx, pal);
@@ -1390,49 +1390,137 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           forkY: src.rackY,
           action: 'attach',
         });
-        // 2. Lift pallet off rack, back out, and return to loading bay
-        wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.16 });
-        wps.push({
-          pos: src.aisleStand.clone(),
-          yaw: src.yawBackAisle,
-          forkY: travelForkY,
-          phaseLabel: `2/3 · ${forkLabel} đưa ${cmd.palletCode} ra bãi chất lên xe tải`,
-        });
-        wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
-        if (src.aisleEntry.distanceTo(dInfo.crossDockPos) > 0.25) {
+        const palForPick = stateRef.current.pallets.find((x) => x.id === cmd.palletId);
+        const isPartialPick =
+          cmd.source === 'outbound_pick' &&
+          typeof cmd.pickQty === 'number' &&
+          !!palForPick &&
+          cmd.pickQty > 0 &&
+          cmd.pickQty < palForPick.qty;
+
+        if (cmd.source === 'outbound_pick') {
+          // Stage pallet at outbound dock without driving cargo truck away
+          wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.16 });
           wps.push({
-            pos: dInfo.crossDockPos.clone(),
-            yaw: yawAlongCross(src.aisleEntry, dInfo.crossDockPos),
+            pos: src.aisleStand.clone(),
+            yaw: src.yawBackAisle,
             forkY: travelForkY,
+            phaseLabel: `2/3 · ${forkLabel} đưa ${cmd.palletCode} ra bãi xuất`,
+          });
+          wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
+          if (src.aisleEntry.distanceTo(dInfo.crossDockPos) > 0.25) {
+            wps.push({
+              pos: dInfo.crossDockPos.clone(),
+              yaw: yawAlongCross(src.aisleEntry, dInfo.crossDockPos),
+              forkY: travelForkY,
+            });
+          }
+
+          if (isPartialPick && palForPick) {
+            const remQty = palForPick.qty - cmd.pickQty!;
+            wps.push({
+              pos: dInfo.dockTurnStand.clone(),
+              yaw: dInfo.yawToTruck,
+              forkY: 0.26,
+              phaseLabel: `2/3 · ${forkLabel} tách ${cmd.pickQty}/${palForPick.qty} ${palForPick.unit} tại bãi xuất`,
+            });
+            wps.push({
+              pos: dInfo.dockStand.clone(),
+              yaw: dInfo.yawToTruck,
+              forkY: 0.18,
+            });
+            wps.push({
+              pos: dInfo.dockTurnStand.clone(),
+              yaw: dInfo.yawToTruck,
+              forkY: travelForkY,
+              phaseLabel: `3/3 · ${forkLabel} trả phần dư ${remQty} ${palForPick.unit} về ${src.label}`,
+            });
+            if (dInfo.crossDockPos.distanceTo(src.aisleEntry) > 0.25) {
+              wps.push({
+                pos: dInfo.crossDockPos.clone(),
+                yaw: yawAlongCross(dInfo.dockTurnStand, dInfo.crossDockPos),
+                forkY: travelForkY,
+              });
+              wps.push({
+                pos: src.aisleEntry.clone(),
+                yaw: yawAlongCross(dInfo.crossDockPos, src.aisleEntry),
+                forkY: travelForkY,
+              });
+            }
+            wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
+            wps.push({ pos: src.aisleStand.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
+            wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.14 });
+            wps.push({
+              pos: src.engageStand.clone(),
+              yaw: src.yawFacingSlot,
+              forkY: src.rackY,
+              action: 'detach',
+            });
+            wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: travelForkY });
+          } else {
+            wps.push({
+              pos: dInfo.dockTurnStand.clone(),
+              yaw: dInfo.yawToTruck,
+              forkY: 0.24,
+              phaseLabel: `3/3 · Đặt ${cmd.palletCode} tại bãi xuất chờ đóng gói`,
+            });
+            wps.push({
+              pos: dInfo.dockStand.clone(),
+              yaw: dInfo.yawToTruck,
+              forkY: 0.14,
+              action: 'detach_to_dock',
+            });
+            wps.push({
+              pos: dInfo.dockTurnStand.clone(),
+              yaw: dInfo.yawToTruck,
+              forkY: travelForkY,
+            });
+          }
+        } else {
+          // 2. Lift pallet off rack, back out, and return to loading bay
+          wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY + 0.16 });
+          wps.push({
+            pos: src.aisleStand.clone(),
+            yaw: src.yawBackAisle,
+            forkY: travelForkY,
+            phaseLabel: `2/3 · ${forkLabel} đưa ${cmd.palletCode} ra bãi chất lên xe tải`,
+          });
+          wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
+          if (src.aisleEntry.distanceTo(dInfo.crossDockPos) > 0.25) {
+            wps.push({
+              pos: dInfo.crossDockPos.clone(),
+              yaw: yawAlongCross(src.aisleEntry, dInfo.crossDockPos),
+              forkY: travelForkY,
+            });
+          }
+          // 3. Face cargo truck & lift pallet to flatbed height
+          wps.push({
+            pos: dInfo.dockTurnStand.clone(),
+            yaw: dInfo.yawToTruck,
+            forkY: TRUCK_BED_Y + 0.18,
+            truckPos: dInfo.truckParkedPos.clone(),
+          });
+          wps.push({
+            pos: dInfo.dockStand.clone(),
+            yaw: dInfo.yawToTruck,
+            forkY: TRUCK_BED_Y,
+            truckPos: dInfo.truckParkedPos.clone(),
+            action: 'detach_to_truck',
+          });
+          // 4. Forklift backs clear & cargo truck drives out with pallet
+          wps.push({
+            pos: dInfo.dockTurnStand.clone(),
+            yaw: dInfo.yawToTruck,
+            forkY: travelForkY,
+            phaseLabel: `3/3 · Xe tải chở ${cmd.palletCode} xuất kho (${forkLabel})`,
+          });
+          wps.push({
+            pos: dInfo.dockTurnStand.clone(),
+            yaw: dInfo.yawToTruck,
+            forkY: travelForkY,
+            truckPos: dInfo.truckAwayPos.clone(),
           });
         }
-        // 3. Face cargo truck & lift pallet to flatbed height
-        wps.push({
-          pos: dInfo.dockTurnStand.clone(),
-          yaw: dInfo.yawToTruck,
-          forkY: TRUCK_BED_Y + 0.18,
-          truckPos: dInfo.truckParkedPos.clone(),
-        });
-        wps.push({
-          pos: dInfo.dockStand.clone(),
-          yaw: dInfo.yawToTruck,
-          forkY: TRUCK_BED_Y,
-          truckPos: dInfo.truckParkedPos.clone(),
-          action: 'detach_to_truck',
-        });
-        // 4. Forklift backs clear & cargo truck drives out with pallet
-        wps.push({
-          pos: dInfo.dockTurnStand.clone(),
-          yaw: dInfo.yawToTruck,
-          forkY: travelForkY,
-          phaseLabel: `3/3 · Xe tải chở ${cmd.palletCode} xuất kho (${forkLabel})`,
-        });
-        wps.push({
-          pos: dInfo.dockTurnStand.clone(),
-          yaw: dInfo.yawToTruck,
-          forkY: travelForkY,
-          truckPos: dInfo.truckAwayPos.clone(),
-        });
       }
 
       return wps;
@@ -1608,7 +1696,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       const activeTruck: CargoTruckRig | null =
         cmd.kind === 'inbound'
           ? cargoTruckIn
-          : cmd.kind === 'outbound'
+          : cmd.kind === 'outbound' && cmd.source !== 'outbound_pick'
           ? cargoTruckOut
           : null;
 
@@ -1777,7 +1865,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     function enqueueRandomSimulationStep() {
       const { pallets: plist, slotAssignments: assigns, layout: l } = stateRef.current;
       if (l.total <= 1) return;
-      const inStock = plist.filter((x) => !palletStatus(x).out);
+      const inStock = plist.filter((x) => !palletStatus(x).out && !x.staged);
       if (inStock.length === 0) return;
 
       const occupiedSet = new Set<number>(assigns.values());
@@ -2247,12 +2335,28 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
             activeAnim.palletMesh.position.set(0, 0, 0);
             activeAnim.palletMesh.rotation.set(0, 0, 0);
             activeAnim.onTruck = true;
+          } else if (wp.action === 'detach_to_dock' && activeAnim.attached) {
+            activeAnim.attached = false;
+            activeAnim.fork.cargoAnchor.remove(activeAnim.palletMesh);
+            dynamicGroup.add(activeAnim.palletMesh);
+            const dockPos = getDockGeometryInfo(
+              stateRef.current.params,
+              l,
+              activeAnim.cmd.kind === 'outbound' ? 'out' : 'in'
+            ).dockPos;
+            activeAnim.palletMesh.position.set(dockPos.x, 0, dockPos.z);
           } else if (wp.action === 'detach' && activeAnim.attached) {
             activeAnim.attached = false;
             activeAnim.fork.cargoAnchor.remove(activeAnim.palletMesh);
             dynamicGroup.add(activeAnim.palletMesh);
-            if (activeAnim.cmd.toSlot !== null) {
-              const { row, col, lvl } = slotIndexToRCL(activeAnim.cmd.toSlot, l);
+            const restoreSlot =
+              activeAnim.cmd.toSlot !== null
+                ? activeAnim.cmd.toSlot
+                : activeAnim.cmd.source === 'outbound_pick'
+                ? activeAnim.cmd.fromSlot
+                : null;
+            if (restoreSlot !== null) {
+              const { row, col, lvl } = slotIndexToRCL(restoreSlot, l);
               const targetPos = palletWorldPos(row, col, lvl, stateRef.current.params, l, _v3A);
               const dims = getDimsForPallet(stateRef.current.params, l);
               activeAnim.palletMesh.position.set(

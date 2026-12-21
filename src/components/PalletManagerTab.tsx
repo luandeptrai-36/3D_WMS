@@ -150,6 +150,9 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         setProductGroup(defCat);
       }
     }
+    if (zoneId !== 'cold') {
+      setExpiry('');
+    }
     setFormMsg(null);
   }, [zoneId]);
 
@@ -165,10 +168,10 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             mfgDate || dateIn || todayISO(),
             1
           ),
-        expiryDate: expiry,
+        expiryDate: zoneId === 'cold' || editId ? expiry : '',
         itemName: name,
       }),
-    [skuCode, category, name, existingSkus, lotNumber, productGroup, mfgDate, dateIn, expiry]
+    [skuCode, category, name, existingSkus, lotNumber, productGroup, mfgDate, dateIn, expiry, zoneId, editId]
   );
 
   const handleAutoGenerateSku = (overrideCat?: string) => {
@@ -348,6 +351,15 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       return;
     }
 
+    const existingForEdit = editId ? pallets.find((x) => x.id === editId) : undefined;
+    const effExpiry = editId
+      ? zoneId === 'cold'
+        ? expiry
+        : existingForEdit?.expiry || ''
+      : zoneId === 'cold'
+      ? expiry
+      : '';
+
     const baseCode = code.trim() || generateNextCode();
     const effGroup = (productGroup.trim() || deriveProductGroup(trimmedName)).toUpperCase();
     const effMfg = mfgDate || dateIn || todayISO();
@@ -358,7 +370,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       skuCode: effSku,
       categoryCode: category,
       lotNumber: effectiveLot,
-      expiryDate: expiry,
+      expiryDate: effExpiry,
       itemName: trimmedName,
     }).hri;
     const baseLpn =
@@ -403,7 +415,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         unit: unit.trim() || 'thùng',
         price: parsedPrice,
         unitWeight: parsedUnitWeight,
-        expiry,
+        expiry: effExpiry,
         note: note.trim(),
         ...handover,
       });
@@ -458,7 +470,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
           unit: unit.trim() || 'thùng',
           price: parsedPrice,
           unitWeight: parsedUnitWeight,
-          expiry,
+          expiry: effExpiry,
           note: `${note.trim() ? note.trim() + ' | ' : ''}Thuộc lô ${baseCode} (${i}/${count})`,
           ...handover,
         });
@@ -490,7 +502,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         unit: unit.trim() || 'thùng',
         price: parsedPrice,
         unitWeight: parsedUnitWeight,
-        expiry,
+        expiry: effExpiry,
         note: note.trim(),
         ...handover,
       });
@@ -574,8 +586,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     totalValue += (p.qty || 0) * (p.price || 0);
     const st = palletStatus(p);
     if (!st.out) totalIn++;
-    if (st.expiryState === 'expiring') totalExpiring++;
-    if (st.expiryState === 'expired') totalExpired++;
+    if (p.expiry && st.expiryState === 'expiring') totalExpiring++;
+    if (p.expiry && st.expiryState === 'expired') totalExpired++;
   }
 
   const filteredList = pallets
@@ -607,8 +619,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         const st = palletStatus(p);
         if (filterStatus === 'in' && st.out) return false;
         if (filterStatus === 'out' && !st.out) return false;
-        if (filterStatus === 'expiring' && st.expiryState !== 'expiring') return false;
-        if (filterStatus === 'expired' && st.expiryState !== 'expired') return false;
+        if (filterStatus === 'expiring' && (!p.expiry || st.expiryState !== 'expiring')) return false;
+        if (filterStatus === 'expired' && (!p.expiry || st.expiryState !== 'expired')) return false;
         if (filterStatus === 'quarantine' && (st.out || st.effectiveQc !== 'quarantine')) return false;
         if (filterStatus === 'locked' && (st.out || st.effectiveQc !== 'locked')) return false;
       }
@@ -857,21 +869,21 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
             />
           </div>
 
-          <div>
-            <label className="block text-[11px] text-[#64748b] mb-1">
-              Hạn sử dụng (HSD)
-              {zoneId === 'cold' && (
+          {zoneId === 'cold' && (
+            <div>
+              <label className="block text-[11px] text-[#64748b] mb-1">
+                Hạn sử dụng (HSD)
                 <span className="text-[#dc2626] font-semibold"> * (bắt buộc FEFO)</span>
-              )}
-            </label>
-            <input
-              type="date"
-              value={expiry}
-              onChange={(e) => setExpiry(e.target.value)}
-              required={zoneId === 'cold'}
-              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
-            />
-          </div>
+              </label>
+              <input
+                type="date"
+                value={expiry}
+                onChange={(e) => setExpiry(e.target.value)}
+                required
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs font-mono-tabular text-[#0f172a]"
+              />
+            </div>
+          )}
 
           <div>
             <label className="block text-[11px] text-[#64748b] mb-1">Phân nhóm ABC</label>
@@ -1195,11 +1207,15 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                         {p.batchIndex && (
                           <span className="text-[#0f766e]">({p.batchIndex})</span>
                         )}
-                        {reservedDo && (
+                        {p.staged ? (
+                          <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-[#fef3c7] text-[#b45309] border border-[#fcd34d]">
+                            Chờ giao · {p.staged.doCode}
+                          </span>
+                        ) : reservedDo ? (
                           <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold bg-[#fffbeb] text-[#b45309] border border-[#fde68a]">
                             Giữ cho {reservedDo}
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       {p.lpnCode && (
                         <div className="text-[10px] text-[#64748b]">{p.lpnCode}</div>
@@ -1208,7 +1224,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
                     <td className="py-2.5 px-3 text-[#0f172a] min-w-[170px]">{p.name}</td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
-                        {!st.out && (
+                        {!st.out && !p.staged && (
                           <button
                             type="button"
                             onClick={() => onLocateIn3D(p.id)}
