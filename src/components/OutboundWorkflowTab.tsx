@@ -1569,7 +1569,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                     <option value="">-- Chọn sản phẩm đang tồn ({zoneMeta.label}) --</option>
                     {filteredProductOptions.map((opt) => (
                       <option key={opt.skuKey} value={opt.skuKey}>
-                        {opt.skuCode ? `${opt.name} · SKU ${opt.skuCode}` : opt.name}
+                        {opt.skuCode ? `${opt.name} : ${opt.skuCode}` : opt.name}
                       </option>
                     ))}
                   </select>
