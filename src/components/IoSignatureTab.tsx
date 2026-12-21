@@ -418,7 +418,7 @@ export const IoSignatureTab: React.FC<IoSignatureTabProps> = ({
             onClick={() => setIoType('out')}
             className={`py-2.5 px-4 border text-xs font-medium text-left cursor-pointer transition-colors ${
               ioType === 'out'
-                ? 'border-[#0f766e] bg-[#fffbeb] text-[#0f172a]'
+                ? 'border-[#0284c7] bg-[#f8fafc] text-[#0f172a]'
                 : 'border-[#dbe3ec] bg-[#f8fafc] text-[#64748b]'
             }`}
           >

@@ -153,11 +153,14 @@ export interface ForkliftRig {
  * Builds a composite 10-part procedural 3D counterbalance forklift grounded at y = 0.
  * Forward direction is +X.
  */
-export function createForkliftModel(shadowTex: THREE.CanvasTexture): ForkliftRig {
+export function createForkliftModel(
+  shadowTex: THREE.CanvasTexture,
+  bodyColor = 0xff7a29
+): ForkliftRig {
   const root = new THREE.Group();
 
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0xff7a29,
+    color: bodyColor,
     roughness: 0.42,
     metalness: 0.25,
   });

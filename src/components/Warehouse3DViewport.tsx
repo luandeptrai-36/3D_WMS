@@ -120,10 +120,13 @@ interface Waypoint {
   truckPos?: THREE.Vector3;
   action?: 'attach' | 'detach' | 'detach_to_truck' | 'none';
   phaseLabel?: string;
+  actorFork?: ForkliftRig;
 }
 
 interface ActiveAnim {
   cmd: PalletMoveCommand;
+  fork: ForkliftRig;
+  truck: CargoTruckRig | null;
   waypoints: Waypoint[];
   segIndex: number;
   segProgress: number;
@@ -405,10 +408,44 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     const motionVisualGroup = new THREE.Group();
     scene.add(staticGroup, rackGroup, slotGroup, dynamicGroup, motionVisualGroup);
 
-    // Forklift & Cargo Truck rigs at dock
-    const forklift: ForkliftRig = createForkliftModel(shadowTex);
-    const cargoTruck: CargoTruckRig = createCargoTruckModel(shadowTex);
-    dynamicGroup.add(forklift.root, cargoTruck.root);
+    // Dual Forklifts (Inbound & Outbound) & separate Cargo Truck rigs at dock
+    const forkliftIn: ForkliftRig = createForkliftModel(shadowTex, 0x0f766e);
+    const forkInTag = createLabelSprite('XE NHẬP', '#0f766e');
+    forkInTag.scale.multiplyScalar(0.68);
+    forkInTag.position.set(-0.2, 2.65, 0);
+    forkliftIn.root.add(forkInTag);
+
+    const forkliftOut: ForkliftRig = createForkliftModel(shadowTex, 0xea580c);
+    const forkOutTag = createLabelSprite('XE XUẤT', '#ea580c');
+    forkOutTag.scale.multiplyScalar(0.68);
+    forkOutTag.position.set(-0.2, 2.65, 0);
+    forkliftOut.root.add(forkOutTag);
+
+    const cargoTruckIn: CargoTruckRig = createCargoTruckModel(shadowTex);
+    const cargoTruckOut: CargoTruckRig = createCargoTruckModel(shadowTex);
+
+    // Tint inbound truck rails teal (0x0f766e) and outbound truck cab/rails orange (0xea580c)
+    const visitedInMats = new Set<THREE.Material>();
+    cargoTruckIn.root.traverse((obj) => {
+      const mat = (obj as THREE.Mesh).material;
+      if (mat instanceof THREE.MeshStandardMaterial && !visitedInMats.has(mat)) {
+        visitedInMats.add(mat);
+        if (mat.color.getHex() === 0xd96822) mat.color.setHex(0x0f766e);
+      }
+    });
+    const visitedOutMats = new Set<THREE.Material>();
+    cargoTruckOut.root.traverse((obj) => {
+      const mat = (obj as THREE.Mesh).material;
+      if (mat instanceof THREE.MeshStandardMaterial && !visitedOutMats.has(mat)) {
+        visitedOutMats.add(mat);
+        const hex = mat.color.getHex();
+        if (hex === 0x2b4c6b) mat.color.setHex(0xea580c);
+        else if (hex === 0xd96822) mat.color.setHex(0xf97316);
+        else if (hex === 0x3b424c) mat.color.setHex(0x7c2d12);
+      }
+    });
+
+    dynamicGroup.add(forkliftIn.root, forkliftOut.root, cargoTruckIn.root, cargoTruckOut.root);
 
     // Drag preview helpers
     const dragSnapBox = new THREE.LineSegments(
@@ -460,8 +497,32 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         : { dx: p.plW * 0.9, dy: p.plH * 0.92, dz: p.plL * 0.9 };
     }
 
-    function getDockGeometryInfo(p: WarehouseParams, l: WarehouseLayout) {
-      const dockPos = getDockWorldPos(p, l);
+    const DOCK_BAY_WIDTH = 4.6;
+    const MIN_DOCK_EDGE_GAP = 3.0;
+
+    function getDockGeometryInfo(
+      p: WarehouseParams,
+      l: WarehouseLayout,
+      kind: 'in' | 'out'
+    ) {
+      const baseDock = getDockWorldPos(p, l);
+      const wallSpan = l.alongLength ? p.W : p.L;
+      const rawLateral = Math.min(14, Math.max(5, wallSpan * 0.22));
+      const minGapHalf = DOCK_BAY_WIDTH / 2 + MIN_DOCK_EDGE_GAP / 2;
+      const maxInsideHalf = Math.max(minGapHalf, wallSpan * 0.5 - DOCK_BAY_WIDTH * 0.5);
+      const lateral =
+        wallSpan >= DOCK_BAY_WIDTH * 2 + MIN_DOCK_EDGE_GAP
+          ? Math.min(rawLateral, maxInsideHalf)
+          : Math.max(DOCK_BAY_WIDTH / 2 + 0.25, Math.min(rawLateral, wallSpan * 0.42));
+      const lateralSign = kind === 'in' ? -1 : 1;
+
+      const dockPos = baseDock.clone();
+      if (l.alongLength) {
+        dockPos.z += lateralSign * lateral;
+      } else {
+        dockPos.x += lateralSign * lateral;
+      }
+
       const dirOut = l.alongLength
         ? new THREE.Vector3(-1, 0, 0)
         : new THREE.Vector3(0, 0, -1);
@@ -508,15 +569,39 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       };
     }
 
+    let lastLayoutGeometryKey = '';
+
+    function computeLayoutGeometryKey() {
+      const { zoneId: zId, params: p, layout: l } = stateRef.current;
+      return `${zId}|${p.L}|${p.W}|${p.H}|${l.alongLength}|${l.numRows}|${l.perRow}|${l.levels}`;
+    }
+
+    function positionTrucksIdle() {
+      const { params: p, layout: l } = stateRef.current;
+      const dInfoIn = getDockGeometryInfo(p, l, 'in');
+      const dInfoOut = getDockGeometryInfo(p, l, 'out');
+
+      cargoTruckIn.root.position.copy(dInfoIn.truckParkedPos);
+      cargoTruckIn.root.rotation.y = dInfoIn.yawToTruck;
+
+      cargoTruckOut.root.position.copy(dInfoOut.truckParkedPos);
+      cargoTruckOut.root.rotation.y = dInfoOut.yawToTruck;
+    }
+
     function positionVehiclesIdle() {
       const { params: p, layout: l } = stateRef.current;
-      const dInfo = getDockGeometryInfo(p, l);
-      forklift.root.position.copy(dInfo.dockTurnStand);
-      forklift.root.rotation.y = dInfo.yawToTruck;
-      forklift.carriage.position.y = 0.18;
+      const dInfoIn = getDockGeometryInfo(p, l, 'in');
+      const dInfoOut = getDockGeometryInfo(p, l, 'out');
 
-      cargoTruck.root.position.copy(dInfo.truckParkedPos);
-      cargoTruck.root.rotation.y = dInfo.yawToTruck;
+      forkliftIn.root.position.copy(dInfoIn.dockTurnStand);
+      forkliftIn.root.rotation.y = dInfoIn.yawToTruck;
+      forkliftIn.carriage.position.y = 0.18;
+
+      forkliftOut.root.position.copy(dInfoOut.dockTurnStand);
+      forkliftOut.root.rotation.y = dInfoOut.yawToTruck;
+      forkliftOut.carriage.position.y = 0.18;
+
+      positionTrucksIdle();
     }
 
     function applyCameraPreset(preset: CameraPreset, immediate = false) {
@@ -546,13 +631,25 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           nextTarget = new THREE.Vector3(aisleCoord, p.H * 0.28, p.W * 0.55);
         }
       } else if (preset === 'dock') {
-        const dock = getDockWorldPos(p, l);
+        const dockCenter = getDockWorldPos(p, l);
+        const dInfoIn = getDockGeometryInfo(p, l, 'in');
+        const dInfoOut = getDockGeometryInfo(p, l, 'out');
+        const lateralSpan = dInfoIn.dockPos.distanceTo(dInfoOut.dockPos);
+        const dist = Math.max(22, lateralSpan * 1.15);
         if (l.alongLength) {
-          nextPos = new THREE.Vector3(dock.x - 13.5, 11.2, dock.z + 15);
-          nextTarget = new THREE.Vector3(dock.x + 4.5, 1.2, dock.z);
+          nextPos = new THREE.Vector3(
+            dockCenter.x - dist * 0.85,
+            Math.max(13.5, dist * 0.55),
+            dockCenter.z + dist * 0.72
+          );
+          nextTarget = new THREE.Vector3(dockCenter.x + 2.5, 1.0, dockCenter.z);
         } else {
-          nextPos = new THREE.Vector3(dock.x + 15, 11.2, dock.z - 13.5);
-          nextTarget = new THREE.Vector3(dock.x, 1.2, dock.z + 4.5);
+          nextPos = new THREE.Vector3(
+            dockCenter.x + dist * 0.72,
+            Math.max(13.5, dist * 0.55),
+            dockCenter.z - dist * 0.85
+          );
+          nextTarget = new THREE.Vector3(dockCenter.x, 1.0, dockCenter.z + 2.5);
         }
       }
 
@@ -595,6 +692,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const ch = grp.children[0];
         grp.remove(ch);
         ch.traverse((obj) => {
+          if (obj instanceof THREE.Sprite && obj.material.map) {
+            obj.material.map.dispose();
+          }
           const mesh = obj as THREE.Mesh;
           if (mesh.geometry) mesh.geometry.dispose();
           if (mesh.material) {
@@ -704,58 +804,66 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       floor.receiveShadow = true;
       staticGroup.add(floor);
 
-      // Loading Dock bay apron extending under cargo truck & cross-aisle approach
-      const dInfo = getDockGeometryInfo(p, l);
-      const dockPos = dInfo.dockPos;
-      const bayLen = Math.abs(l.alongLength ? dockPos.x : dockPos.z) + 8.5;
-      const bayWidth = 4.6;
-      const bayCenterX = l.alongLength ? -bayLen / 2 : dockPos.x;
-      const bayCenterZ = l.alongLength ? dockPos.z : -bayLen / 2;
+      // Separate Loading Dock bays: BÃI NHẬP (IN) and BÃI XUẤT (OUT)
+      const buildDockBay = (
+        kind: 'in' | 'out',
+        colorHex: number,
+        labelText: string,
+        labelCss: string
+      ) => {
+        const dInfo = getDockGeometryInfo(p, l, kind);
+        const dockPos = dInfo.dockPos;
+        const bayLen = Math.abs(l.alongLength ? dockPos.x : dockPos.z) + 8.5;
+        const bayCenterX = l.alongLength ? -bayLen / 2 : dockPos.x;
+        const bayCenterZ = l.alongLength ? dockPos.z : -bayLen / 2;
 
-      const dockPadGeo = l.alongLength
-        ? new THREE.PlaneGeometry(bayLen, bayWidth)
-        : new THREE.PlaneGeometry(bayWidth, bayLen);
-      const dockPadMat = new THREE.MeshStandardMaterial({
-        color: 0x94a3b8,
-        roughness: 0.85,
-        metalness: 0.05,
-      });
-      const dockPad = new THREE.Mesh(dockPadGeo, dockPadMat);
-      dockPad.rotation.x = -Math.PI / 2;
-      dockPad.position.set(bayCenterX, 0.005, bayCenterZ);
-      dockPad.receiveShadow = true;
-      staticGroup.add(dockPad);
+        const dockPadGeo = l.alongLength
+          ? new THREE.PlaneGeometry(bayLen, DOCK_BAY_WIDTH)
+          : new THREE.PlaneGeometry(DOCK_BAY_WIDTH, bayLen);
+        const dockPadMat = new THREE.MeshStandardMaterial({
+          color: 0x94a3b8,
+          roughness: 0.85,
+          metalness: 0.05,
+        });
+        const dockPad = new THREE.Mesh(dockPadGeo, dockPadMat);
+        dockPad.rotation.x = -Math.PI / 2;
+        dockPad.position.set(bayCenterX, 0.005, bayCenterZ);
+        dockPad.receiveShadow = true;
+        staticGroup.add(dockPad);
 
-      const dockBorderGeo = l.alongLength
-        ? new THREE.BoxGeometry(bayLen, 0.02, bayWidth)
-        : new THREE.BoxGeometry(bayWidth, 0.02, bayLen);
-      const dockBorder = new THREE.LineSegments(
-        new THREE.EdgesGeometry(dockBorderGeo),
-        new THREE.LineBasicMaterial({ color: 0x0f766e })
-      );
-      dockBorder.position.set(bayCenterX, 0.02, bayCenterZ);
-      staticGroup.add(dockBorder);
+        const dockBorderGeo = l.alongLength
+          ? new THREE.BoxGeometry(bayLen, 0.02, DOCK_BAY_WIDTH)
+          : new THREE.BoxGeometry(DOCK_BAY_WIDTH, 0.02, bayLen);
+        const dockBorder = new THREE.LineSegments(
+          new THREE.EdgesGeometry(dockBorderGeo),
+          new THREE.LineBasicMaterial({ color: colorHex })
+        );
+        dockBorder.position.set(bayCenterX, 0.02, bayCenterZ);
+        staticGroup.add(dockBorder);
 
-      // Center guide stripe inside loading bay
-      const guideLen = bayLen - 1.2;
-      const guideGeo = l.alongLength
-        ? new THREE.PlaneGeometry(guideLen, 0.14)
-        : new THREE.PlaneGeometry(0.14, guideLen);
-      const guideMesh = new THREE.Mesh(
-        guideGeo,
-        new THREE.MeshBasicMaterial({ color: 0x0f766e, transparent: true, opacity: 0.65 })
-      );
-      guideMesh.rotation.x = -Math.PI / 2;
-      guideMesh.position.set(bayCenterX, 0.012, bayCenterZ);
-      staticGroup.add(guideMesh);
+        const guideLen = bayLen - 1.2;
+        const guideGeo = l.alongLength
+          ? new THREE.PlaneGeometry(guideLen, 0.14)
+          : new THREE.PlaneGeometry(0.14, guideLen);
+        const guideMesh = new THREE.Mesh(
+          guideGeo,
+          new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.65 })
+        );
+        guideMesh.rotation.x = -Math.PI / 2;
+        guideMesh.position.set(bayCenterX, 0.012, bayCenterZ);
+        staticGroup.add(guideMesh);
 
-      const dockLabel = createLabelSprite('BÃI XE NHẬP / XUẤT', '#0f766e');
-      dockLabel.position.set(
-        dInfo.truckParkedPos.x,
-        3.25,
-        dInfo.truckParkedPos.z
-      );
-      staticGroup.add(dockLabel);
+        const dockLabel = createLabelSprite(labelText, labelCss);
+        dockLabel.position.set(
+          dInfo.truckParkedPos.x,
+          3.25,
+          dInfo.truckParkedPos.z
+        );
+        staticGroup.add(dockLabel);
+      };
+
+      buildDockBay('in', 0x0f766e, 'BÃI NHẬP (IN)', '#0f766e');
+      buildDockBay('out', 0xea580c, 'BÃI XUẤT (OUT)', '#ea580c');
 
       // Warehouse grid & wireframe envelope
       const grid = new THREE.GridHelper(
@@ -1084,10 +1192,11 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
      * Builds collision-free 3D cargo truck + forklift path waypoints between rack slots and dock.
      * Forklift always drives nose-first along aisles and rotates in place before engaging racks.
      */
-    function buildMoveWaypoints(cmd: PalletMoveCommand): Waypoint[] {
+    function buildMoveWaypoints(cmd: PalletMoveCommand, activeFork: ForkliftRig): Waypoint[] {
       const { params: p, layout: l } = stateRef.current;
       const crossCoord = -2.2;
-      const dInfo = getDockGeometryInfo(p, l);
+      const dInfo = getDockGeometryInfo(p, l, cmd.kind === 'outbound' ? 'out' : 'in');
+      const forkLabel = activeFork === forkliftIn ? 'Xe nhập' : 'Xe xuất';
       const travelForkY = 0.22;
       const wps: Waypoint[] = [];
 
@@ -1153,7 +1262,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           pos: src.aisleEntry.clone(),
           yaw: src.yawAlongAisle,
           forkY: travelForkY,
-          phaseLabel: `Xe nâng tới ${src.label} lấy ${cmd.palletCode}`,
+          phaseLabel: `${forkLabel} tới ${src.label} lấy ${cmd.palletCode}`,
         });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY });
@@ -1172,7 +1281,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
             pos: src.aisleEntry.clone(),
             yaw: src.yawBackAisle,
             forkY: travelForkY,
-            phaseLabel: `Chuyển ${cmd.palletCode} sang ${dst.label}`,
+            phaseLabel: `${forkLabel} chuyển ${cmd.palletCode} sang ${dst.label}`,
           });
           wps.push({
             pos: dst.aisleEntry.clone(),
@@ -1185,7 +1294,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
             pos: dst.aisleStand.clone(),
             yaw: dst.slotPos.x >= src.slotPos.x ? dst.yawAlongAisle : dst.yawBackAisle,
             forkY: travelForkY,
-            phaseLabel: `Chuyển ${cmd.palletCode} sang ${dst.label}`,
+            phaseLabel: `${forkLabel} chuyển ${cmd.palletCode} sang ${dst.label}`,
           });
         }
 
@@ -1200,13 +1309,13 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: travelForkY });
       } else if (cmd.kind === 'inbound' && cmd.toSlot !== null) {
         const dst = slotCoordInfo(cmd.toSlot);
-        // 1. Cargo truck drives into loading bay with pallet on bed; forklift stands ready facing truck
+        // 1. Cargo truck drives into loading bay with pallet on bed; inbound forklift stands ready facing truck
         wps.push({
           pos: dInfo.dockTurnStand.clone(),
           yaw: dInfo.yawToTruck,
           forkY: TRUCK_BED_Y,
           truckPos: dInfo.truckParkedPos.clone(),
-          phaseLabel: `1/3 · Xe tải chở ${cmd.palletCode} vào bãi`,
+          phaseLabel: `1/3 · Xe tải chở ${cmd.palletCode} vào bãi (${forkLabel})`,
         });
         // 2. Forklift slides forks under pallet on truck bed and picks it up
         wps.push({
@@ -1215,7 +1324,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           forkY: TRUCK_BED_Y,
           truckPos: dInfo.truckParkedPos.clone(),
           action: 'attach',
-          phaseLabel: `2/3 · Xe nâng lấy ${cmd.palletCode} từ xe tải`,
+          phaseLabel: `2/3 · ${forkLabel} lấy ${cmd.palletCode} từ xe tải`,
         });
         // 3. Lift pallet off truck bed and back out cleanly
         wps.push({
@@ -1228,7 +1337,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           pos: dInfo.crossDockPos.clone(),
           yaw: dst.yawAlongAisle,
           forkY: travelForkY,
-          phaseLabel: `3/3 · Xe nâng đưa ${cmd.palletCode} vào ${dst.label}`,
+          phaseLabel: `3/3 · ${forkLabel} đưa ${cmd.palletCode} vào ${dst.label}`,
         });
         if (dInfo.crossDockPos.distanceTo(dst.aisleEntry) > 0.25) {
           wps.push({
@@ -1250,13 +1359,13 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         wps.push({ pos: dst.aisleStand.clone(), yaw: dst.yawFacingSlot, forkY: travelForkY });
       } else if (cmd.kind === 'outbound' && cmd.fromSlot !== null) {
         const src = slotCoordInfo(cmd.fromSlot);
-        // 1. Forklift drives along cross-aisle & nose-first down rack aisle to source slot
+        // 1. Outbound forklift drives along cross-aisle & nose-first down rack aisle to source slot
         if (dInfo.crossDockPos.distanceTo(src.aisleEntry) > 0.25) {
           wps.push({
             pos: dInfo.crossDockPos.clone(),
             yaw: yawAlongCross(dInfo.dockTurnStand, dInfo.crossDockPos),
             forkY: travelForkY,
-            phaseLabel: `1/3 · Xe nâng tới ${src.label} lấy ${cmd.palletCode}`,
+            phaseLabel: `1/3 · ${forkLabel} tới ${src.label} lấy ${cmd.palletCode}`,
           });
           wps.push({
             pos: src.aisleEntry.clone(),
@@ -1268,7 +1377,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           pos: src.aisleEntry.clone(),
           yaw: src.yawAlongAisle,
           forkY: travelForkY,
-          phaseLabel: `1/3 · Xe nâng tới ${src.label} lấy ${cmd.palletCode}`,
+          phaseLabel: `1/3 · ${forkLabel} tới ${src.label} lấy ${cmd.palletCode}`,
         });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawAlongAisle, forkY: travelForkY });
         wps.push({ pos: src.aisleStand.clone(), yaw: src.yawFacingSlot, forkY: src.rackY });
@@ -1284,7 +1393,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           pos: src.aisleStand.clone(),
           yaw: src.yawBackAisle,
           forkY: travelForkY,
-          phaseLabel: `2/3 · Đưa ${cmd.palletCode} ra bãi chất lên xe tải`,
+          phaseLabel: `2/3 · ${forkLabel} đưa ${cmd.palletCode} ra bãi chất lên xe tải`,
         });
         wps.push({ pos: src.aisleEntry.clone(), yaw: src.yawBackAisle, forkY: travelForkY });
         if (src.aisleEntry.distanceTo(dInfo.crossDockPos) > 0.25) {
@@ -1313,7 +1422,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           pos: dInfo.dockTurnStand.clone(),
           yaw: dInfo.yawToTruck,
           forkY: travelForkY,
-          phaseLabel: `3/3 · Xe tải chở ${cmd.palletCode} xuất kho`,
+          phaseLabel: `3/3 · Xe tải chở ${cmd.palletCode} xuất kho (${forkLabel})`,
         });
         wps.push({
           pos: dInfo.dockTurnStand.clone(),
@@ -1435,12 +1544,88 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       return slotBeaconMat;
     }
 
+    function distPointToSeg2DSq(
+      px: number,
+      pz: number,
+      ax: number,
+      az: number,
+      bx: number,
+      bz: number
+    ): number {
+      const abx = bx - ax;
+      const abz = bz - az;
+      const lenSq = abx * abx + abz * abz;
+      if (lenSq < 1e-6) {
+        const dx = px - ax;
+        const dz = pz - az;
+        return dx * dx + dz * dz;
+      }
+      const t = Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq));
+      const cx = ax + t * abx;
+      const cz = az + t * abz;
+      const dx = px - cx;
+      const dz = pz - cz;
+      return dx * dx + dz * dz;
+    }
+
+    function buildSafeAisleExitIfInsideRacks(
+      fork: ForkliftRig,
+      p: WarehouseParams,
+      l: WarehouseLayout,
+      phaseLabel?: string
+    ): Waypoint[] {
+      const crossCoord = -2.2;
+      const pos = fork.root.position;
+      const insideCoord = l.alongLength ? pos.x : pos.z;
+      if (insideCoord <= -0.5) return [];
+
+      const exitPos = l.alongLength
+        ? new THREE.Vector3(crossCoord, 0, pos.z)
+        : new THREE.Vector3(pos.x, 0, crossCoord);
+      const exitYaw = l.alongLength ? Math.PI : Math.PI / 2;
+      return [
+        {
+          pos: exitPos,
+          yaw: exitYaw,
+          forkY: 0.22,
+          actorFork: fork,
+          phaseLabel,
+        },
+      ];
+    }
+
     function startNextQueuedAnimation() {
       if (activeAnim || moveQueueRef.current.length === 0) return;
       const cmd = moveQueueRef.current[0];
       const { params: p, layout: l } = stateRef.current;
       const dims = getDimsForPallet(p, l);
-      const dInfo = getDockGeometryInfo(p, l);
+      const dInfoIn = getDockGeometryInfo(p, l, 'in');
+      const dInfoOut = getDockGeometryInfo(p, l, 'out');
+      const dInfo = cmd.kind === 'outbound' ? dInfoOut : dInfoIn;
+      const activeTruck: CargoTruckRig | null =
+        cmd.kind === 'inbound'
+          ? cargoTruckIn
+          : cmd.kind === 'outbound'
+          ? cargoTruckOut
+          : null;
+
+      // Assign forklift by command kind: inbound -> forkliftIn, outbound -> forkliftOut, relocate -> nearest to source slot
+      let activeFork: ForkliftRig = forkliftIn;
+      if (cmd.kind === 'outbound') {
+        activeFork = forkliftOut;
+      } else if (cmd.kind === 'relocate' && cmd.fromSlot !== null && cmd.fromSlot >= 0 && cmd.fromSlot < l.total) {
+        const { row, col, lvl } = slotIndexToRCL(cmd.fromSlot, l);
+        const srcPos = palletWorldPos(row, col, lvl, p, l, _v3A);
+        const distInSq = forkliftIn.root.position.distanceToSquared(srcPos);
+        const distOutSq = forkliftOut.root.position.distanceToSquared(srcPos);
+        activeFork = distInSq <= distOutSq ? forkliftIn : forkliftOut;
+      }
+      const otherFork: ForkliftRig = activeFork === forkliftIn ? forkliftOut : forkliftIn;
+      const activeForkLabel = activeFork === forkliftIn ? 'Xe nhập' : 'Xe xuất';
+      const otherForkLabel = otherFork === forkliftIn ? 'Xe nhập' : 'Xe xuất';
+
+      // Ensure trucks stay parked in their own bays before starting
+      positionTrucksIdle();
 
       const lvlForColor =
         cmd.fromSlot !== null
@@ -1468,10 +1653,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       if (cmd.kind === 'inbound' && cmd.toSlot !== null) {
         hiddenSlots.add(cmd.toSlot);
         rebuildSlots();
-        // Start truck outside bay carrying the inbound pallet on its flatbed
-        cargoTruck.root.position.copy(dInfo.truckAwayPos);
-        cargoTruck.root.rotation.y = dInfo.yawToTruck;
-        cargoTruck.cargoAnchor.add(palletMesh);
+        // Start inbound truck outside inbound bay carrying the pallet on its flatbed
+        cargoTruckIn.root.position.copy(dInfo.truckAwayPos);
+        cargoTruckIn.root.rotation.y = dInfo.yawToTruck;
+        cargoTruckIn.cargoAnchor.add(palletMesh);
         palletMesh.position.set(0, 0, 0);
         palletMesh.rotation.set(0, 0, 0);
         onTruck = true;
@@ -1482,47 +1667,106 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         hiddenSlots.add(cmd.fromSlot);
         rebuildSlots();
         dynamicGroup.add(palletMesh);
-        cargoTruck.root.position.copy(dInfo.truckParkedPos);
-        cargoTruck.root.rotation.y = dInfo.yawToTruck;
+        if (activeTruck) {
+          activeTruck.root.position.copy(dInfo.truckParkedPos);
+          activeTruck.root.rotation.y = dInfo.yawToTruck;
+        }
       } else {
         palletMesh.position.set(dInfo.dockPos.x, 0, dInfo.dockPos.z);
         dynamicGroup.add(palletMesh);
       }
 
-      const waypoints = buildMoveWaypoints(cmd);
-      if (waypoints.length === 0) {
+      const baseWaypoints = buildMoveWaypoints(cmd, activeFork);
+      if (baseWaypoints.length === 0) {
         dynamicGroup.remove(palletMesh);
-        cargoTruck.cargoAnchor.remove(palletMesh);
+        cargoTruckIn.cargoAnchor.remove(palletMesh);
+        cargoTruckOut.cargoAnchor.remove(palletMesh);
         disposeGroupChildren(motionVisualGroup);
         hiddenSlots.clear();
         callbacksRef.current.onCompleteMove(cmd);
         return;
       }
 
-      const slotBeaconMat = buildMotionVisuals(cmd, waypoints, dims);
+      // If activeFork finished its previous move inside a rack aisle, exit smoothly to cross-aisle first
+      const activeExitWaypoints = buildSafeAisleExitIfInsideRacks(activeFork, p, l);
+
+      // Prevent the two forklifts from ever driving through each other:
+      // check if otherFork stands within 2.5m of crossDockPos or any segment along activeFork's route
+      const ox = otherFork.root.position.x;
+      const oz = otherFork.root.position.z;
+      const clearRadiusSq = 2.5 * 2.5;
+      let isObstructing =
+        (ox - dInfo.crossDockPos.x) * (ox - dInfo.crossDockPos.x) +
+          (oz - dInfo.crossDockPos.z) * (oz - dInfo.crossDockPos.z) <
+        clearRadiusSq;
+
+      const checkPts = [
+        activeFork.root.position,
+        ...activeExitWaypoints.map((w) => w.pos),
+        ...baseWaypoints.map((w) => w.pos),
+      ];
+      if (!isObstructing) {
+        for (let i = 0; i < checkPts.length; i++) {
+          const pt = checkPts[i];
+          if ((ox - pt.x) * (ox - pt.x) + (oz - pt.z) * (oz - pt.z) < clearRadiusSq) {
+            isObstructing = true;
+            break;
+          }
+          if (i > 0) {
+            const prev = checkPts[i - 1];
+            if (distPointToSeg2DSq(ox, oz, prev.x, prev.z, pt.x, pt.z) < clearRadiusSq) {
+              isObstructing = true;
+              break;
+            }
+          }
+        }
+      }
+
+      const yieldWaypoints: Waypoint[] = [];
+      if (isObstructing) {
+        const otherDockInfo = otherFork === forkliftIn ? dInfoIn : dInfoOut;
+        const yieldLabel = `${otherForkLabel} lùi nhường đường cho ${activeForkLabel}`;
+        const otherExit = buildSafeAisleExitIfInsideRacks(otherFork, p, l, yieldLabel);
+        yieldWaypoints.push(...otherExit);
+        if (otherFork.root.position.distanceTo(otherDockInfo.dockTurnStand) > 0.35 || otherExit.length > 0) {
+          yieldWaypoints.push({
+            pos: otherDockInfo.dockTurnStand.clone(),
+            yaw: otherDockInfo.yawToTruck,
+            forkY: 0.18,
+            actorFork: otherFork,
+            phaseLabel: yieldLabel,
+          });
+        }
+      }
+
+      const waypoints: Waypoint[] = [...yieldWaypoints, ...activeExitWaypoints, ...baseWaypoints];
+      const slotBeaconMat = buildMotionVisuals(cmd, baseWaypoints, dims);
+      const firstActorFork = waypoints[0]?.actorFork ?? activeFork;
 
       activeAnim = {
         cmd,
+        fork: activeFork,
+        truck: activeTruck,
         waypoints,
         segIndex: 0,
         segProgress: 0,
         palletMesh,
         attached: false,
         onTruck,
-        startPos: forklift.root.position.clone(),
-        startYaw: forklift.root.rotation.y,
-        startForkY: forklift.carriage.position.y,
-        startTruckPos: cargoTruck.root.position.clone(),
+        startPos: firstActorFork.root.position.clone(),
+        startYaw: firstActorFork.root.rotation.y,
+        startForkY: firstActorFork.carriage.position.y,
+        startTruckPos: activeTruck ? activeTruck.root.position.clone() : new THREE.Vector3(),
         slotBeaconMat,
       };
 
       const initialLabel =
         waypoints[0]?.phaseLabel ||
         (cmd.kind === 'inbound'
-          ? `Xe 3D đang nhập ${cmd.palletCode}`
+          ? `${activeForkLabel} đang nhập ${cmd.palletCode}`
           : cmd.kind === 'outbound'
-          ? `Xe 3D đang xuất ${cmd.palletCode}`
-          : `Đang chuyển ${cmd.palletCode}`);
+          ? `${activeForkLabel} đang xuất ${cmd.palletCode}`
+          : `${activeForkLabel} đang chuyển ${cmd.palletCode}`);
       callbacksRef.current.setActiveMotionLabel(initialLabel);
       requestRender();
     }
@@ -1919,6 +2163,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       if (activeAnim) {
         needsAnotherFrame = true;
         const wp = activeAnim.waypoints[activeAnim.segIndex];
+        const stepFork = wp.actorFork ?? activeAnim.fork;
         const dist = activeAnim.startPos.distanceTo(wp.pos);
         const truckDist = wp.truckPos ? activeAnim.startTruckPos.distanceTo(wp.truckPos) : 0;
         const liftDelta = Math.abs(activeAnim.startForkY - wp.forkY);
@@ -1944,10 +2189,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
             ? 2 * activeAnim.segProgress * activeAnim.segProgress
             : 1 - Math.pow(-2 * activeAnim.segProgress + 2, 2) / 2;
 
-        forklift.root.position.lerpVectors(activeAnim.startPos, wp.pos, ease);
-        forklift.root.rotation.y = activeAnim.startYaw + dYawTotal * ease;
+        stepFork.root.position.lerpVectors(activeAnim.startPos, wp.pos, ease);
+        stepFork.root.rotation.y = activeAnim.startYaw + dYawTotal * ease;
 
-        forklift.carriage.position.y = THREE.MathUtils.lerp(
+        stepFork.carriage.position.y = THREE.MathUtils.lerp(
           activeAnim.startForkY,
           wp.forkY,
           ease
@@ -1957,45 +2202,50 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           activeAnim.slotBeaconMat.opacity = 0.16 + 0.18 * ((Math.sin(elapsed * 6.0) + 1) * 0.5);
         }
 
-        // Move cargo truck when segment specifies truckPos
-        if (wp.truckPos) {
-          cargoTruck.root.position.lerpVectors(activeAnim.startTruckPos, wp.truckPos, ease);
+        // Move active cargo truck when segment specifies truckPos
+        if (wp.truckPos && activeAnim.truck) {
+          activeAnim.truck.root.position.lerpVectors(activeAnim.startTruckPos, wp.truckPos, ease);
           const truckSpin = (truckDist * dt * speedMult) / 0.36;
-          for (const tw of cargoTruck.wheels) {
+          for (const tw of activeAnim.truck.wheels) {
             tw.rotation.z -= truckSpin;
           }
         }
-        cargoTruck.beacon.rotation.y += dt * 6;
+        if (activeAnim.truck) {
+          activeAnim.truck.beacon.rotation.y += dt * 6;
+        }
 
-        // Spin forklift wheels proportional to linear movement
+        // Spin moving forklift wheels proportional to linear movement
         const wheelSpin = (dist * dt * speedMult) / 0.25;
-        for (const w of forklift.wheels) {
+        for (const w of stepFork.wheels) {
           w.rotation.z -= wheelSpin;
         }
-        forklift.beacon.rotation.y += dt * 8;
+        stepFork.beacon.rotation.y += dt * 8;
+        if (stepFork !== activeAnim.fork) {
+          activeAnim.fork.beacon.rotation.y += dt * 4;
+        }
 
         if (activeAnim.segProgress >= 1) {
           if (wp.action === 'attach' && !activeAnim.attached) {
             activeAnim.attached = true;
-            if (activeAnim.onTruck) {
-              cargoTruck.cargoAnchor.remove(activeAnim.palletMesh);
+            if (activeAnim.onTruck && activeAnim.truck) {
+              activeAnim.truck.cargoAnchor.remove(activeAnim.palletMesh);
               activeAnim.onTruck = false;
             } else {
               dynamicGroup.remove(activeAnim.palletMesh);
             }
-            forklift.cargoAnchor.add(activeAnim.palletMesh);
+            activeAnim.fork.cargoAnchor.add(activeAnim.palletMesh);
             activeAnim.palletMesh.position.set(0, 0, 0);
             activeAnim.palletMesh.rotation.set(0, 0, 0);
-          } else if (wp.action === 'detach_to_truck' && activeAnim.attached) {
+          } else if (wp.action === 'detach_to_truck' && activeAnim.attached && activeAnim.truck) {
             activeAnim.attached = false;
-            forklift.cargoAnchor.remove(activeAnim.palletMesh);
-            cargoTruck.cargoAnchor.add(activeAnim.palletMesh);
+            activeAnim.fork.cargoAnchor.remove(activeAnim.palletMesh);
+            activeAnim.truck.cargoAnchor.add(activeAnim.palletMesh);
             activeAnim.palletMesh.position.set(0, 0, 0);
             activeAnim.palletMesh.rotation.set(0, 0, 0);
             activeAnim.onTruck = true;
           } else if (wp.action === 'detach' && activeAnim.attached) {
             activeAnim.attached = false;
-            forklift.cargoAnchor.remove(activeAnim.palletMesh);
+            activeAnim.fork.cargoAnchor.remove(activeAnim.palletMesh);
             dynamicGroup.add(activeAnim.palletMesh);
             if (activeAnim.cmd.toSlot !== null) {
               const { row, col, lvl } = slotIndexToRCL(activeAnim.cmd.toSlot, l);
@@ -2007,31 +2257,41 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                 targetPos.z
               );
             } else {
-              const dockPos = getDockWorldPos(stateRef.current.params, l);
+              const dockPos = getDockGeometryInfo(
+                stateRef.current.params,
+                l,
+                activeAnim.cmd.kind === 'outbound' ? 'out' : 'in'
+              ).dockPos;
               activeAnim.palletMesh.position.set(dockPos.x, 0, dockPos.z);
             }
           }
 
           activeAnim.segIndex++;
           activeAnim.segProgress = 0;
-          activeAnim.startPos.copy(forklift.root.position);
-          activeAnim.startYaw = forklift.root.rotation.y;
-          activeAnim.startForkY = forklift.carriage.position.y;
-          activeAnim.startTruckPos.copy(cargoTruck.root.position);
 
           if (activeAnim.segIndex >= activeAnim.waypoints.length) {
             const finishedCmd = activeAnim.cmd;
             dynamicGroup.remove(activeAnim.palletMesh);
-            forklift.cargoAnchor.remove(activeAnim.palletMesh);
-            cargoTruck.cargoAnchor.remove(activeAnim.palletMesh);
+            forkliftIn.cargoAnchor.remove(activeAnim.palletMesh);
+            forkliftOut.cargoAnchor.remove(activeAnim.palletMesh);
+            cargoTruckIn.cargoAnchor.remove(activeAnim.palletMesh);
+            cargoTruckOut.cargoAnchor.remove(activeAnim.palletMesh);
             disposeGroupChildren(motionVisualGroup);
             hiddenSlots.clear();
             activeAnim = null;
-            positionVehiclesIdle();
+            // Re-park trucks only; completed forklift remains where it stopped (no teleport)
+            positionTrucksIdle();
             callbacksRef.current.setActiveMotionLabel(null);
             callbacksRef.current.onCompleteMove(finishedCmd);
           } else {
             const nextWp = activeAnim.waypoints[activeAnim.segIndex];
+            const nextFork = nextWp.actorFork ?? activeAnim.fork;
+            activeAnim.startPos.copy(nextFork.root.position);
+            activeAnim.startYaw = nextFork.root.rotation.y;
+            activeAnim.startForkY = nextFork.carriage.position.y;
+            if (activeAnim.truck) {
+              activeAnim.startTruckPos.copy(activeAnim.truck.root.position);
+            }
             if (nextWp?.phaseLabel) {
               callbacksRef.current.setActiveMotionLabel(nextWp.phaseLabel);
             }
@@ -2083,7 +2343,15 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       rebuildScene: () => {
         rebuildStaticAndRacks();
         rebuildSlots();
-        if (!activeAnim) positionVehiclesIdle();
+        const nextLayoutKey = computeLayoutGeometryKey();
+        if (!activeAnim) {
+          if (nextLayoutKey !== lastLayoutGeometryKey) {
+            positionVehiclesIdle();
+          } else {
+            positionTrucksIdle();
+          }
+        }
+        lastLayoutGeometryKey = nextLayoutKey;
         requestRender();
       },
       updateRackOpacity: (nextOpacity: number) => {
@@ -2093,13 +2361,16 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       resetAnimations: () => {
         if (activeAnim) {
           dynamicGroup.remove(activeAnim.palletMesh);
-          forklift.cargoAnchor.remove(activeAnim.palletMesh);
-          cargoTruck.cargoAnchor.remove(activeAnim.palletMesh);
+          forkliftIn.cargoAnchor.remove(activeAnim.palletMesh);
+          forkliftOut.cargoAnchor.remove(activeAnim.palletMesh);
+          cargoTruckIn.cargoAnchor.remove(activeAnim.palletMesh);
+          cargoTruckOut.cargoAnchor.remove(activeAnim.palletMesh);
           activeAnim = null;
         }
         disposeGroupChildren(motionVisualGroup);
         hiddenSlots.clear();
         positionVehiclesIdle();
+        lastLayoutGeometryKey = computeLayoutGeometryKey();
         callbacksRef.current.setActiveMotionLabel(null);
         rebuildSlots();
         requestRender();
@@ -2486,7 +2757,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                     onClick={() => engineRef.current?.applyPreset('dock')}
                     className="inline-flex items-center justify-center h-7 px-2 rounded-md border border-[#cbd5e1]/80 bg-white/70 hover:bg-[#f1f5f9] text-[#334155] text-xs whitespace-nowrap cursor-pointer transition-colors"
                   >
-                    Bãi xuất
+                    Bãi nhập / xuất
                   </button>
                 </div>
               </div>
@@ -2638,7 +2909,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   type="button"
                   onClick={onQuickInbound3D}
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0284c7] hover:bg-[#0369a1] border border-[#0284c7] text-white font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                  title="Xe tải chở pallet mới tới bãi và xe nâng 3D tự động nhập vào vị trí tối ưu"
+                  title="Xe tải chở pallet mới tới bãi nhập và xe nâng 3D tự động nhập vào vị trí tối ưu"
                 >
                   <PackagePlus className="w-3.5 h-3.5" />
                   Nhập hàng
@@ -2647,7 +2918,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                   type="button"
                   onClick={onQuickOutbound3D}
                   className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#0f766e] hover:bg-[#0d9488] border border-[#0f766e] text-white font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                  title="Xe nâng 3D tự tới vị trí lấy pallet theo đúng nguyên tắc FIFO/LIFO/FEFO bỏ lên xe tải xuất hàng"
+                  title="Xe nâng 3D tự tới vị trí lấy pallet theo đúng nguyên tắc FIFO/LIFO/FEFO bỏ lên xe tải tại bãi xuất"
                 >
                   <PackageMinus className="w-3.5 h-3.5" />
                   Xuất hàng

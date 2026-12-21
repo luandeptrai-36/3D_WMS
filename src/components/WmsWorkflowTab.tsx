@@ -154,9 +154,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const [unitWeight, setUnitWeight] = useState('8');
   const [unitVolume, setUnitVolume] = useState('0.04');
   const [price, setPrice] = useState('180000');
-  const [dock, setDock] = useState(
-    WAREHOUSE_ZONES[zoneId].label
-  );
+  const [dock, setDock] = useState('Bãi nhập (IN)');
   const [eta] = useState(nowLocalISO());
   const [storageType, setStorageType] = useState<StorageType>(
     zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal'
@@ -339,7 +337,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     const today = todayISO();
     const seq = nextLotSequenceForDay(existingLotRecords, defCat, today);
     setStorageType(zoneId === 'cold' ? 'cold' : zoneId === 'material' ? 'fragile' : 'normal');
-    setDock(WAREHOUSE_ZONES[zoneId].label);
+    setDock('Bãi nhập (IN)');
     setCategory(defCat);
     setProductGroup(defCat);
     setAsnCode(generateStandardLotCode(defCat, today, seq));

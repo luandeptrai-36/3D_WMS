@@ -190,7 +190,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   // Step 1: Create DO form state
   const [doCode, setDoCode] = useState(() => generateDoCode(outboundOrders));
   const [customer, setCustomer] = useState('');
-  const [dock, setDock] = useState(`Dock Xuất ${WAREHOUSE_ZONES[zoneId].label}`);
+  const [dock, setDock] = useState('Bãi xuất (OUT)');
   const [plannedTime, setPlannedTime] = useState(() => nowLocalISO());
   const [receiverNote, setReceiverNote] = useState('');
   const [note, setNote] = useState('');
@@ -209,6 +209,14 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const [pickScanLpn, setPickScanLpn] = useState('');
   const [pickScanSlot, setPickScanSlot] = useState('');
   const [pickFeedback, setPickFeedback] = useState<{ text: string; ok: boolean } | null>(null);
+  const [pickLpnFlash, setPickLpnFlash] = useState(false);
+  const [pickSlotFlash, setPickSlotFlash] = useState(false);
+  const [pickLpnScanned, setPickLpnScanned] = useState(false);
+  const [pickSlotScanned, setPickSlotScanned] = useState(false);
+  const pickLpnInputRef = useRef<HTMLInputElement | null>(null);
+  const pickSlotInputRef = useRef<HTMLInputElement | null>(null);
+  const pickLpnFlashTimerRef = useRef<number | null>(null);
+  const pickSlotFlashTimerRef = useRef<number | null>(null);
 
   // Step 4: QC & Packing state (local edits synced to order on confirm)
   const [packEdits, setPackEdits] = useState<Record<string, OutboundPackItem>>({});
@@ -234,13 +242,30 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
   const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | OutboundOrder['status']>('all');
   const [previewOrderId, setPreviewOrderId] = useState<string | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (pickLpnFlashTimerRef.current !== null) {
+        window.clearTimeout(pickLpnFlashTimerRef.current);
+      }
+      if (pickSlotFlashTimerRef.current !== null) {
+        window.clearTimeout(pickSlotFlashTimerRef.current);
+      }
+    };
+  }, []);
+
   // Reset zone-bound UI state cleanly on zone switch
   useEffect(() => {
-    setDock(`Dock Xuất ${WAREHOUSE_ZONES[zoneId].label}`);
+    setDock('Bãi xuất (OUT)');
     setDoCode(generateDoCode(outboundOrders));
     setDraftLines([{ id: `line_${Date.now()}`, skuKey: '', qtyRequested: '50', unit: 'thùng' }]);
     setStep1Msg(null);
     setAllocMsg(null);
+    setPickScanLpn('');
+    setPickScanSlot('');
+    setPickLpnFlash(false);
+    setPickSlotFlash(false);
+    setPickLpnScanned(false);
+    setPickSlotScanned(false);
     setPickFeedback(null);
     setPackFeedback(null);
     setShipFeedback(null);
@@ -480,7 +505,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       doCode: effDoCode,
       customer: customer.trim(),
       receiverNote: receiverNote.trim(),
-      dock: dock.trim() || `Dock Xuất ${zoneMeta.label}`,
+      dock: dock.trim() || 'Bãi xuất (OUT)',
       plannedTime: plannedTime || nowLocalISO(),
       requestedItems: validItems,
       status: 'draft',
@@ -689,6 +714,47 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
       setPickTargetId('');
     }
   }, [pickingOrder, pickingList]);
+
+  const selectedPickItem = useMemo(
+    () => pickingList.find((x) => x.pallet.id === pickTargetId && !x.picked) || null,
+    [pickingList, pickTargetId]
+  );
+
+  const triggerSampleScanLpn = () => {
+    if (!selectedPickItem) return;
+    setPickScanLpn(selectedPickItem.pallet.lpnCode || selectedPickItem.pallet.code);
+    setPickLpnScanned(true);
+    setPickLpnFlash(true);
+    setPickFeedback(null);
+    if (pickLpnFlashTimerRef.current !== null) {
+      window.clearTimeout(pickLpnFlashTimerRef.current);
+    }
+    pickLpnFlashTimerRef.current = window.setTimeout(() => {
+      pickLpnFlashTimerRef.current = null;
+      setPickLpnFlash(false);
+    }, 400);
+  };
+
+  const triggerSampleScanSlot = () => {
+    if (!selectedPickItem) return;
+    setPickScanSlot(selectedPickItem.locStr);
+    setPickSlotScanned(true);
+    setPickSlotFlash(true);
+    setPickFeedback(null);
+    if (pickSlotFlashTimerRef.current !== null) {
+      window.clearTimeout(pickSlotFlashTimerRef.current);
+    }
+    pickSlotFlashTimerRef.current = window.setTimeout(() => {
+      pickSlotFlashTimerRef.current = null;
+      setPickSlotFlash(false);
+    }, 400);
+  };
+
+  const triggerSampleScanBoth = () => {
+    if (!selectedPickItem) return;
+    triggerSampleScanLpn();
+    triggerSampleScanSlot();
+  };
 
   const handleManualVerifyPick = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1857,6 +1923,12 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                         value={pickTargetId}
                         onChange={(e) => {
                           setPickTargetId(e.target.value);
+                          setPickScanLpn('');
+                          setPickScanSlot('');
+                          setPickLpnFlash(false);
+                          setPickSlotFlash(false);
+                          setPickLpnScanned(false);
+                          setPickSlotScanned(false);
                           setPickFeedback(null);
                         }}
                         className="bg-white border border-[#cbd5e1] px-2.5 py-1 text-xs font-mono-tabular text-[#0f172a]"
@@ -1871,36 +1943,115 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                       </select>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <label className="block text-[11px] text-[#64748b] mb-1">
-                          Lớp 1: Quét mã LPN / Pallet
+                        <label className="flex items-center gap-2 text-[11px] text-[#64748b] mb-1">
+                          <span>Lớp 1: Quét mã LPN / Pallet</span>
+                          <span
+                            className={`text-[10px] font-semibold text-[#15803d] bg-[#dcfce7] border border-[#86efac] px-1.5 transition-opacity duration-200 ${
+                              pickLpnScanned && pickScanLpn
+                                ? 'opacity-100'
+                                : 'opacity-0 pointer-events-none'
+                            }`}
+                          >
+                            Đã quét
+                          </span>
                         </label>
-                        <input
-                          type="text"
-                          value={pickScanLpn}
-                          onChange={(e) => setPickScanLpn(e.target.value)}
-                          placeholder="VD: LPN-PL-0001"
-                          className="w-full bg-white border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                        />
+                        <div className="flex gap-1.5">
+                          <input
+                            ref={pickLpnInputRef}
+                            type="text"
+                            value={pickScanLpn}
+                            onChange={(e) => {
+                              setPickScanLpn(e.target.value);
+                              setPickLpnScanned(false);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                pickSlotInputRef.current?.focus();
+                              }
+                            }}
+                            placeholder={
+                              selectedPickItem
+                                ? selectedPickItem.pallet.lpnCode || selectedPickItem.pallet.code
+                                : 'Chọn pallet ở trên'
+                            }
+                            className={`flex-1 min-w-0 border px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a] transition-colors duration-200 ${
+                              pickLpnFlash
+                                ? 'bg-[#dcfce7] border-[#16a34a]'
+                                : 'bg-white border-[#cbd5e1]'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            disabled={!selectedPickItem}
+                            onClick={triggerSampleScanLpn}
+                            className="bg-[#f1f5f9] hover:bg-[#e2e8f0] disabled:opacity-50 disabled:cursor-not-allowed border border-[#cbd5e1] px-2.5 text-[11px] text-[#334155] whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Quét mẫu
+                          </button>
+                        </div>
                       </div>
                       <div>
-                        <label className="block text-[11px] text-[#64748b] mb-1">
-                          Lớp 2: Quét mã vị trí kệ
+                        <label className="flex items-center gap-2 text-[11px] text-[#64748b] mb-1">
+                          <span>Lớp 2: Quét mã vị trí kệ</span>
+                          <span
+                            className={`text-[10px] font-semibold text-[#15803d] bg-[#dcfce7] border border-[#86efac] px-1.5 transition-opacity duration-200 ${
+                              pickSlotScanned && pickScanSlot
+                                ? 'opacity-100'
+                                : 'opacity-0 pointer-events-none'
+                            }`}
+                          >
+                            Đã quét
+                          </span>
                         </label>
-                        <input
-                          type="text"
-                          value={pickScanSlot}
-                          onChange={(e) => setPickScanSlot(e.target.value)}
-                          placeholder="VD: A-01-01-01"
-                          className="w-full bg-white border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                        />
+                        <div className="flex gap-1.5">
+                          <input
+                            ref={pickSlotInputRef}
+                            type="text"
+                            value={pickScanSlot}
+                            onChange={(e) => {
+                              setPickScanSlot(e.target.value);
+                              setPickSlotScanned(false);
+                            }}
+                            placeholder={
+                              selectedPickItem
+                                ? selectedPickItem.locStr
+                                : 'Chọn pallet ở trên'
+                            }
+                            className={`flex-1 min-w-0 border px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a] transition-colors duration-200 ${
+                              pickSlotFlash
+                                ? 'bg-[#dcfce7] border-[#16a34a]'
+                                : 'bg-white border-[#cbd5e1]'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            disabled={!selectedPickItem}
+                            onClick={triggerSampleScanSlot}
+                            className="bg-[#f1f5f9] hover:bg-[#e2e8f0] disabled:opacity-50 disabled:cursor-not-allowed border border-[#cbd5e1] px-2.5 text-[11px] text-[#334155] whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Quét mẫu
+                          </button>
+                        </div>
                       </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="submit"
                         className="bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-4 py-1.5 text-xs cursor-pointer"
                       >
                         Xác nhận lấy hàng
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!selectedPickItem}
+                        onClick={triggerSampleScanBoth}
+                        className="bg-white hover:bg-[#ecfdf5] disabled:opacity-50 disabled:cursor-not-allowed border border-[#0f766e] text-[#0f766e] font-semibold px-3 py-1.5 text-xs cursor-pointer"
+                      >
+                        Quét mẫu cả 2 lớp
                       </button>
                     </div>
 
