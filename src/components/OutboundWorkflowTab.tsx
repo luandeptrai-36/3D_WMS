@@ -46,6 +46,8 @@ import {
 import { CONTAINER_TYPES, SignaturePad, SignaturePadHandle } from './SignaturePad';
 import { getCategoriesForZone, getCategoryOption } from '../utils/gs1Barcode';
 
+const stripSkuSuffix = (sku: string) => sku.replace(/-\d+$/, '');
+
 export type OutboundSubTab =
   | 'order'
   | 'allocate'
@@ -1569,7 +1571,7 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                     <option value="">-- Chọn sản phẩm đang tồn ({zoneMeta.label}) --</option>
                     {filteredProductOptions.map((opt) => (
                       <option key={opt.skuKey} value={opt.skuKey}>
-                        {opt.skuCode ? `${opt.name} : ${opt.skuCode}` : opt.name}
+                        {opt.skuCode ? `${opt.name} : ${stripSkuSuffix(opt.skuCode)}` : opt.name}
                       </option>
                     ))}
                   </select>
