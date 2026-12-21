@@ -40,12 +40,13 @@ import { WarehouseSidebar } from './components/WarehouseSidebar';
 import { Warehouse3DViewport } from './components/Warehouse3DViewport';
 import { PalletManagerTab } from './components/PalletManagerTab';
 import { WmsSubTab, WmsWorkflowTab } from './components/WmsWorkflowTab';
+import { CycleCountTab } from './components/CycleCountTab';
 import { OutboundSubTab, OutboundWorkflowTab } from './components/OutboundWorkflowTab';
 import { IoSignatureTab } from './components/IoSignatureTab';
 import { ImageLightboxModal, PalletDetailModal } from './components/Modals';
 import { defaultCategoryForZone } from './utils/gs1Barcode';
 
-type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'outbound' | 'io';
+type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'cycle' | 'outbound' | 'io';
 
 interface ZoneStore {
   params: WarehouseParams;
@@ -2087,6 +2088,17 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('cycle')}
+            className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'cycle'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            Kiểm Kê
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('outbound')}
             className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'outbound'
@@ -2339,7 +2351,6 @@ export default function App() {
           zoneId={zoneId}
           pallets={pallets}
           asns={asns}
-          cycleCounts={cycleCounts}
           ioRecords={ioRecords}
           layout={layout}
           slotAssignments={slotAssignments}
@@ -2353,11 +2364,21 @@ export default function App() {
           onUpdateAsn={handleUpdateAsn}
           onFinalizeAsnToPallets={handleFinalizeAsnToPallets}
           onConfirmPutAway3D={handleConfirmPutAway3D}
-          onAddCycleCount={handleAddCycleCount}
-          onUpdateCycleCount={handleUpdateCycleCount}
           onOpenImage={(src) => setLightboxSrc(src)}
           onLocateIn3D={handleLocateIn3D}
           onEnqueueMove={enqueueMove}
+        />
+      )}
+
+      {activeTab === 'cycle' && (
+        <CycleCountTab
+          zoneId={zoneId}
+          pallets={pallets}
+          cycleCounts={cycleCounts}
+          onAddCycleCount={handleAddCycleCount}
+          onUpdateCycleCount={handleUpdateCycleCount}
+          layout={layout}
+          slotAssignments={slotAssignments}
         />
       )}
 

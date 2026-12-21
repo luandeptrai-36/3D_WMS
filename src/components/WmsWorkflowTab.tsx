@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AsnRecord,
-  CycleCountTask,
   IoRecord,
   PalletMoveCommand,
   PalletRecord,
@@ -16,7 +15,6 @@ import {
   deriveProductGroup,
   fileToDataURLCompressed,
   fmtDate,
-  fmtVND,
   generateStandardLotCode,
   locLabel,
   nextLotSequenceForDay,
@@ -30,15 +28,11 @@ import {
 import {
   AlertTriangle,
   ArrowRight,
-  BookOpen,
   CheckCircle2,
-  ClipboardCheck,
-  Lock,
   PackageCheck,
   Plus,
   QrCode,
   ScanBarcode,
-  Search,
   Truck,
 } from 'lucide-react';
 
@@ -57,7 +51,7 @@ const ZONE_CATEGORY_HINT: Record<WarehouseZoneId, string> = {
   cold: 'FEFO · thực phẩm, dược phẩm (có hạn sử dụng)',
 };
 
-export type WmsSubTab = 'asn' | 'qc_lpn' | 'putaway' | 'cycle' | 'trace_sop';
+export type WmsSubTab = 'asn' | 'qc_lpn' | 'putaway';
 
 export interface RecentPalletBatch {
   ids: string[];
@@ -81,7 +75,6 @@ interface WmsWorkflowTabProps {
   zoneId: WarehouseZoneId;
   pallets: PalletRecord[];
   asns: AsnRecord[];
-  cycleCounts: CycleCountTask[];
   ioRecords: IoRecord[];
   layout: WarehouseLayout;
   slotAssignments: Map<string, number>;
@@ -104,8 +97,6 @@ interface WmsWorkflowTabProps {
     actor: string,
     lockSlot?: boolean
   ) => void;
-  onAddCycleCount: (task: CycleCountTask) => void;
-  onUpdateCycleCount: (task: CycleCountTask, adjustedQty?: number) => void;
   onOpenImage: (src: string) => void;
   onLocateIn3D: (palletId: string) => void;
   onEnqueueMove: (cmd: Omit<PalletMoveCommand, 'id'>) => void;
@@ -115,8 +106,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   zoneId,
   pallets,
   asns,
-  cycleCounts,
-  ioRecords,
   layout,
   slotAssignments,
   subTab: controlledSubTab,
@@ -129,16 +118,17 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   onUpdateAsn,
   onFinalizeAsnToPallets,
   onConfirmPutAway3D,
-  onAddCycleCount,
-  onUpdateCycleCount,
   onOpenImage,
-  onLocateIn3D,
 }) => {
   const zoneMeta = WAREHOUSE_ZONES[zoneId];
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
 
   const [internalSubTab, setInternalSubTab] = useState<WmsSubTab>('asn');
-  const subTab = controlledSubTab ?? internalSubTab;
+  const rawSubTab = controlledSubTab ?? internalSubTab;
+  const subTab: WmsSubTab =
+    rawSubTab === 'asn' || rawSubTab === 'qc_lpn' || rawSubTab === 'putaway'
+      ? rawSubTab
+      : 'asn';
   const setSubTab = (next: WmsSubTab) => {
     if (onSubTabChange) onSubTabChange(next);
     else setInternalSubTab(next);
@@ -190,14 +180,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
   const [scanLpnInput, setScanLpnInput] = useState('');
   const [scanSlotInput, setScanSlotInput] = useState('');
   const [putAwayFeedback, setPutAwayFeedback] = useState<{ text: string; ok: boolean } | null>(null);
-
-  // Step 7 Cycle Count State
-  const [ccPalletId, setCcPalletId] = useState<string>('');
-  const [ccAuditor, setCcAuditor] = useState('Phạm Văn Minh');
-  const [ccCountInputs, setCcCountInputs] = useState<Record<string, string>>({});
-
-  // Step 8 Traceability Search
-  const [traceQuery, setTraceQuery] = useState('');
 
   const existingLotRecords = useMemo(
     () => [
@@ -1100,83 +1082,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
     );
   };
 
-  // Step 7 Cycle Count Handlers
-  const inStockPallets = pallets.filter(
-    (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
-  );
-
-  const handleCreateCycleCount = () => {
-    const target = inStockPallets.find((p) => p.id === ccPalletId) || inStockPallets[0];
-    if (!target) return;
-    const sIdx = slotAssignments.get(target.id);
-    const locStr =
-      typeof sIdx === 'number' && layout.total > 0
-        ? (() => {
-            const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-            return locLabel(row, col, lvl, zoneId);
-          })()
-        : 'Ngoài kệ';
-
-    onAddCycleCount({
-      id: `cc_${Date.now()}`,
-      createdAt: nowLocalISO().replace('T', ' '),
-      palletId: target.id,
-      palletCode: target.code,
-      lpnCode: target.lpnCode || target.code,
-      lotNumber: target.lotNumber || '—',
-      itemName: target.name,
-      locationCode: locStr,
-      bookQty: target.qty,
-      countedQty: null,
-      status: 'pending',
-      auditor: ccAuditor.trim() || 'Nhân viên kiểm kê',
-      note: 'Kiểm đếm mù định kỳ (Blind Count)',
-    });
-  };
-
-  const handleSubmitBlindCount = (task: CycleCountTask) => {
-    const raw = ccCountInputs[task.id];
-    const val = parseFloat(raw);
-    if (!Number.isFinite(val) || val < 0) return;
-    const isMatch = val === task.bookQty;
-    onUpdateCycleCount({
-      ...task,
-      countedQty: val,
-      status: isMatch ? 'counted_match' : 'variance_pending',
-    });
-  };
-
-  // Step 8 Bidirectional Traceability Lookup
-  const traceMatches = useMemo(() => {
-    const q = traceQuery.trim().toLowerCase();
-    if (!q) return { pallets: [], ios: [] };
-    const matchedPallets = pallets.filter(
-      (p) =>
-        p.code.toLowerCase().includes(q) ||
-        (p.skuCode || '').toLowerCase().includes(q) ||
-        (p.category || '').toLowerCase().includes(q) ||
-        (p.gs1Barcode || '').toLowerCase().includes(q) ||
-        (p.lotNumber || '').toLowerCase().includes(q) ||
-        (p.lpnCode || '').toLowerCase().includes(q) ||
-        (p.asnCode || '').toLowerCase().includes(q) ||
-        p.name.toLowerCase().includes(q)
-    );
-    const matchedCodes = new Set(matchedPallets.map((p) => p.code));
-    const matchedIos = ioRecords.filter(
-      (r) =>
-        r.truck.toLowerCase().includes(q) ||
-        r.cont.toLowerCase().includes(q) ||
-        r.person.toLowerCase().includes(q) ||
-        r.palletsInfo.some(
-          (pi) =>
-            matchedCodes.has(pi.code) ||
-            (pi.lotNumber || '').toLowerCase().includes(q) ||
-            (pi.lpnCode || '').toLowerCase().includes(q)
-        )
-    );
-    return { pallets: matchedPallets, ios: matchedIos };
-  }, [traceQuery, pallets, ioRecords]);
-
   return (
     <div className="max-w-[1440px] mx-auto px-5 py-6 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -1185,7 +1090,7 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
             Quy trình WMS &amp; Quản lí lô hàng
           </h2>
           <p className="text-xs text-[#64748b] mt-1">
-            Vật lý đi đến đâu, dữ liệu cập nhật theo thời gian thực qua quét mã LPN / PDA từ ASN đến Put-away, Cycle Count và Truy xuất 2 chiều.
+            Vật lý đi đến đâu, dữ liệu cập nhật theo thời gian thực qua quét mã LPN / PDA từ ASN đến LPN và Put-away 2 lớp.
           </p>
         </div>
 
@@ -1196,8 +1101,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
               ['asn', '1-2. ASN & Tiếp nhận'],
               ['qc_lpn', '3-4. QC, Mã lô & LPN'],
               ['putaway', `5. Put-away 2 lớp (${pendingPutAwayPallets.length})`],
-              ['cycle', '7. Kiểm kê mù'],
-              ['trace_sop', '8. Truy xuất & SOP'],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -2288,381 +2191,6 @@ export const WmsWorkflowTab: React.FC<WmsWorkflowTabProps> = ({
                 {putAwayFeedback.text}
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {/* ===================== SUB-TAB 4: CYCLE COUNT (BLIND COUNT) ===================== */}
-      {subTab === 'cycle' && (
-        <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-semibold text-[#0f766e]">
-                Bước 7: Kiểm kê luân phiên định kỳ (Blind Count — Kiểm đếm mù)
-              </h3>
-              <p className="text-xs text-[#64748b] mt-0.5">
-                Nhân viên không nhìn thấy số tồn sổ sách trên PDA khi nhập số đếm thực tế.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={ccPalletId}
-                onChange={(e) => setCcPalletId(e.target.value)}
-                className="bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-              >
-                <option value="">Chọn pallet lập lịch kiểm kê...</option>
-                {inStockPallets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.code} ({p.lotNumber || 'No Lot'}) — {p.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                value={ccAuditor}
-                onChange={(e) => setCcAuditor(e.target.value)}
-                placeholder="Nhân viên kiểm kê"
-                className="bg-[#f8fafc] border border-[#cbd5e1] px-2.5 py-1.5 text-xs text-[#0f172a] w-36"
-              />
-              <button
-                type="button"
-                onClick={handleCreateCycleCount}
-                className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-3 py-1.5 text-xs inline-flex items-center gap-1 cursor-pointer"
-              >
-                <ClipboardCheck className="w-3.5 h-3.5" />
-                Tạo nhiệm vụ Cycle Count
-              </button>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto border border-[#dbe3ec]">
-            <table className="w-full border-collapse text-xs">
-              <thead>
-                <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
-                  <th className="py-2.5 px-3">Vị trí</th>
-                  <th className="py-2.5 px-3">LPN / Pallet</th>
-                  <th className="py-2.5 px-3">Mã lô</th>
-                  <th className="py-2.5 px-3">Mặt hàng</th>
-                  <th className="py-2.5 px-3 text-right">Tồn sổ sách</th>
-                  <th className="py-2.5 px-3 text-right">Đếm thực tế (PDA)</th>
-                  <th className="py-2.5 px-3">Kết quả đối soát</th>
-                  <th className="py-2.5 px-3">Thao tác</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#e2e8f0]">
-                {cycleCounts.map((cc) => {
-                  const isPending = cc.status === 'pending';
-                  const diff =
-                    cc.countedQty !== null ? cc.countedQty - cc.bookQty : null;
-                  return (
-                    <tr key={cc.id} className="hover:bg-[#0f766e]/[0.04]">
-                      <td className="py-2.5 px-3 font-mono-tabular text-[#0f766e] font-semibold">
-                        {cc.locationCode}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular">
-                        {cc.lpnCode} <span className="text-[#64748b]">({cc.palletCode})</span>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-[#334155]">
-                        {cc.lotNumber}
-                      </td>
-                      <td className="py-2.5 px-3 text-[#0f172a]">{cc.itemName}</td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-right">
-                        {isPending ? (
-                          <span className="text-[#64748b] inline-flex items-center gap-1">
-                            <Lock className="w-3 h-3" /> Ẩn (Blind)
-                          </span>
-                        ) : (
-                          cc.bookQty
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular text-right">
-                        {isPending ? (
-                          <input
-                            type="number"
-                            min={0}
-                            value={ccCountInputs[cc.id] ?? ''}
-                            onChange={(e) =>
-                              setCcCountInputs((prev) => ({
-                                ...prev,
-                                [cc.id]: e.target.value,
-                              }))
-                            }
-                            placeholder="Nhập SL..."
-                            className="w-20 bg-[#f8fafc] border border-[#cbd5e1] px-2 py-1 text-right text-xs font-mono-tabular text-[#0f172a]"
-                          />
-                        ) : (
-                          cc.countedQty
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono-tabular">
-                        {cc.status === 'pending' && (
-                          <span className="text-[#64748b]">Chờ đếm PDA</span>
-                        )}
-                        {cc.status === 'counted_match' && (
-                          <span className="text-[#15803d]">Khớp sổ sách (0)</span>
-                        )}
-                        {cc.status === 'variance_pending' && (
-                          <span className="text-[#b45309]">
-                            Chênh lệch {diff! > 0 ? `+${diff}` : diff}
-                          </span>
-                        )}
-                        {cc.status === 'approved' && (
-                          <span className="text-[#0284c7]">Đã phê duyệt điều chỉnh</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        {cc.status === 'pending' && (
-                          <button
-                            type="button"
-                            onClick={() => handleSubmitBlindCount(cc)}
-                            className="bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-2.5 py-1 text-[11px] cursor-pointer"
-                          >
-                            Gửi kết quả PDA
-                          </button>
-                        )}
-                        {cc.status === 'variance_pending' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onUpdateCycleCount(
-                                { ...cc, status: 'approved' },
-                                cc.countedQty ?? undefined
-                              )
-                            }
-                            className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1 text-[11px] cursor-pointer"
-                          >
-                            Phê duyệt điều chỉnh
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* ===================== SUB-TAB 5: TRACEABILITY & SOP REFERENCE ===================== */}
-      {subTab === 'trace_sop' && (
-        <div className="space-y-6">
-          {/* Bidirectional Traceability */}
-          <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-[#0f766e]">
-                  Bước 8: Truy xuất nguồn gốc hai chiều tức thì
-                </h3>
-                <p className="text-xs text-[#64748b] mt-0.5">
-                  Nhập Mã lô (LOT), Mã LPN, Mã Pallet, ASN hoặc Biển số xe / Cont để truy ngược từ đơn xuất về QC đầu vào hoặc từ lô về tất cả đơn đã giao.
-                </p>
-              </div>
-              <div className="flex gap-2 w-full sm:w-96">
-                <input
-                  type="text"
-                  value={traceQuery}
-                  onChange={(e) => setTraceQuery(e.target.value)}
-                  placeholder="LOT-2612-DL01, LPN-..., PL-0001, 51F-..."
-                  className="flex-1 bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-3 py-1.5 text-xs font-mono-tabular text-[#0f172a]"
-                />
-                <span className="inline-flex items-center px-2.5 bg-[#f8fafc] border border-[#cbd5e1] text-[#0f766e]">
-                  <Search className="w-4 h-4" />
-                </span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-[#0284c7]">
-                  Chuỗi Lô hàng / Pallet khớp ({traceMatches.pallets.length})
-                </div>
-                {traceMatches.pallets.map((p) => {
-                  const sIdx = slotAssignments.get(p.id);
-                  const st = palletStatus(p);
-                  const locStr =
-                    !st.out && typeof sIdx === 'number' && layout.total > 0
-                      ? (() => {
-                          const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
-                          return locLabel(row, col, lvl, zoneId);
-                        })()
-                      : st.out
-                      ? 'Đã xuất bến'
-                      : 'Chưa lên kệ';
-                  return (
-                    <div
-                      key={p.id}
-                      className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 text-xs space-y-2"
-                    >
-                      <div className="flex items-center justify-between font-mono-tabular">
-                        <span className="font-semibold text-[#0f172a]">
-                          {p.code} · {p.lpnCode || 'Chưa cấp LPN'}
-                        </span>
-                        <span className="text-[#0f766e] font-semibold">{locStr}</span>
-                      </div>
-                      <div className="text-[#334155] font-medium flex flex-wrap items-center gap-2">
-                        <span>{p.name}</span>
-                        {p.skuCode && (
-                          <span className="font-mono-tabular text-[11px] text-[#0f766e]">
-                            SKU: {p.skuCode}
-                          </span>
-                        )}
-                        {p.category && (
-                          <span className="text-[11px] text-[#64748b]">
-                            ({getCategoryLabel(p.category)})
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono-tabular text-[#64748b]">
-                        Lô: <b className="text-[#0f172a]">{p.lotNumber || '—'}</b> · NSX:{' '}
-                        {fmtDate(p.mfgDate)}
-                        {p.expiry ? ` · HSD: ${fmtDate(p.expiry)}` : ''} · QC:{' '}
-                        <b className="text-[#0f172a]">{p.qcInspector || '—'}</b>
-                      </div>
-                      {p.movementHistory && p.movementHistory.length > 0 && (
-                        <div className="pt-2 border-t border-[#e2e8f0] space-y-1">
-                          {p.movementHistory.map((m) => (
-                            <div
-                              key={m.id}
-                              className="text-[11px] font-mono-tabular text-[#475569]"
-                            >
-                              <span className="text-[#0284c7]">{m.time}</span> · {m.fromLoc} →{' '}
-                              {m.toLoc} ({m.actor}) {m.note ? `— ${m.note}` : ''}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      {!st.out && (
-                        <button
-                          type="button"
-                          onClick={() => onLocateIn3D(p.id)}
-                          className="text-[11px] text-[#0f766e] hover:underline cursor-pointer"
-                        >
-                          Mở định vị ô kệ trong Kho 3D →
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-                {traceMatches.pallets.length === 0 && (
-                  <div className="p-4 border border-dashed border-[#dbe3ec] text-xs text-[#64748b]">
-                    Không tìm thấy lô / pallet khớp.
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-[#0f766e]">
-                  Phiếu Xuất / Nhập liên quan ({traceMatches.ios.length})
-                </div>
-                {traceMatches.ios.map((r) => (
-                  <div
-                    key={r.id}
-                    className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 text-xs space-y-1.5"
-                  >
-                    <div className="flex justify-between font-mono-tabular">
-                      <span className="font-semibold text-[#0f766e]">
-                        {r.type === 'out' ? 'Xuất kho' : 'Nhập kho'} ({r.strategy || 'MANUAL'})
-                      </span>
-                      <span className="text-[#64748b]">{r.time.replace('T', ' ')}</span>
-                    </div>
-                    <div className="font-mono-tabular text-[#0f172a]">
-                      Xe: {r.truck || '—'} · Cont: {r.cont || '—'} · Người ký: {r.person}
-                    </div>
-                    <div className="font-mono-tabular text-[#64748b]">
-                      Lô / Pallet: {r.palletsInfo.map((pi) => `${pi.code}${pi.lotNumber ? ` (${pi.lotNumber})` : ''}`).join(', ')}
-                    </div>
-                    <div className="font-mono-tabular text-[#334155]">
-                      Giá trị: {fmtVND(r.totalVal)}
-                    </div>
-                  </div>
-                ))}
-                {traceMatches.ios.length === 0 && (
-                  <div className="p-4 border border-dashed border-[#dbe3ec] text-xs text-[#64748b]">
-                    Chưa có phiếu xuất/nhập liên quan từ khóa này.
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* SOP-WMS-01 Coordination Reference */}
-          <div className="bg-white border border-[#dbe3ec] rounded-xl shadow-xs p-5 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#0f172a]">
-              <BookOpen className="w-4 h-4 text-[#0f766e]" />
-              <span>Bảng tổng hợp phối hợp thao tác kho &amp; hệ thống WMS (SOP-WMS-01 v1.0)</span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-              <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 space-y-1">
-                <div className="font-semibold text-[#0f766e]">1. Cấu trúc mã lô chuẩn</div>
-                <p className="font-mono-tabular text-[#0f172a]">PVC-261215-001</p>
-                <p className="text-[#475569]">
-                  Mã sản phẩm (PVC) + Ngày SX YYMMDD (261215) + Số thứ tự lô trong ngày (001).
-                </p>
-              </div>
-              <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 space-y-1">
-                <div className="font-semibold text-[#0f766e]">2. Nguyên tắc 3 kho chuyên biệt</div>
-                <p className="text-[#475569]">
-                  <b className="text-[#0f172a]">Khu A (FIFO):</b> từ cửa vào trong (khoang 01 → cuối), tầng theo ABC. Nhập trước xuất trước.{' '}
-                  <b className="text-[#0f172a]">Khu B (LIFO):</b> từ cửa vào trong (khoang 01 → cuối), xếp theo trọng lượng: nặng dưới, nhẹ trên. Nhập sau xuất trước.{' '}
-                  <b className="text-[#0f172a]">Khu C (FEFO):</b> HSD ngắn đặt gần cửa (khoang nhỏ), HSD xa đặt sâu hơn, tầng theo ABC.
-                </p>
-              </div>
-              <div className="border border-[#dbe3ec] bg-[#f8fafc] p-3.5 space-y-1">
-                <div className="font-semibold text-[#0f766e]">3. Phân nhóm ABC (Quy luật 80/20)</div>
-                <p className="text-[#475569]">
-                  <b className="text-[#0f766e]">Nhóm A</b> (10–20% SP, 70–80% giá trị): tầng giữa.{' '}
-                  <b className="text-[#0284c7]">Nhóm B</b> (30% SP, 15–25% giá trị): tầng dưới.{' '}
-                  <b className="text-[#0f172a]">Nhóm C</b> (50–60% SP, 5–10% giá trị): tầng trên.{' '}
-                  <span className="text-[#64748b]">(Khu B không dùng ABC để chọn tầng.)</span>
-                </p>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto border border-[#dbe3ec]">
-              <table className="w-full border-collapse text-xs">
-                <thead>
-                  <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
-                    <th className="py-2.5 px-3">Giai đoạn</th>
-                    <th className="py-2.5 px-3">Thao tác thực tế tại kho</th>
-                    <th className="py-2.5 px-3">Xử lý dữ liệu trên phần mềm WMS</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#e2e8f0] text-[#334155]">
-                  <tr>
-                    <td className="py-2.5 px-3 font-medium text-[#0f766e]">1. Chuẩn bị nhập</td>
-                    <td className="py-2.5 px-3">Nhận chứng từ từ NCC, bố trí cửa nhập và vùng đệm.</td>
-                    <td className="py-2.5 px-3">Tiếp nhận PO/ASN, tính thể tích, lập kế hoạch nhân sự và cửa nhập.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-medium text-[#0f766e]">2. Tiếp nhận &amp; QC</td>
-                    <td className="py-2.5 px-3">Dỡ hàng xuống Staging Area, kiểm ngoại quan, lấy mẫu.</td>
-                    <td className="py-2.5 px-3">Ghi nhận QC, cấp mã lô và phân loại Available / Quarantine.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-medium text-[#0f766e]">3. Định danh &amp; Nhập</td>
-                    <td className="py-2.5 px-3">In và dán tem LPN lên pallet/thùng, dùng PDA quét từng kiện.</td>
-                    <td className="py-2.5 px-3">Đối chiếu thực nhập với ASN theo thời gian thực, cảnh báo sai lệch.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-medium text-[#0f766e]">4. Lưu trữ (Put-away)</td>
-                    <td className="py-2.5 px-3">Đưa hàng lên kệ bằng xe nâng, quét xác nhận 2 lớp (LPN + ô kệ).</td>
-                    <td className="py-2.5 px-3">Đề xuất ô kệ tối ưu, khóa tọa độ lưu trữ và cộng tồn khả dụng.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-medium text-[#0f766e]">5. Giám sát &amp; Kiểm kê</td>
-                    <td className="py-2.5 px-3">Chuyển kệ nội bộ, thực hiện đếm hàng định kỳ qua PDA.</td>
-                    <td className="py-2.5 px-3">Hiển thị bản đồ kho, cảnh báo cận date, khóa lô hết hạn, kiểm kê mù.</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2.5 px-3 font-medium text-[#0f766e]">6. Xuất &amp; Truy xuất</td>
-                    <td className="py-2.5 px-3">Lấy hàng theo dẫn đường PDA, kiểm tra chống nhầm lô, xuất bến.</td>
-                    <td className="py-2.5 px-3">Phân bổ xuất theo FEFO/FIFO, chặn quét sai lô, lưu vết 2 chiều.</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
           </div>
         </div>
       )}

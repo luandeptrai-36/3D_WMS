@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AbcClass,
   PalletRecord,
@@ -22,6 +22,7 @@ import {
   todayISO,
 } from '../utils/warehouseMath';
 import {
+  ChevronDown,
   Download,
   Edit3,
   Eye,
@@ -29,7 +30,6 @@ import {
   Paperclip,
   Plus,
   RotateCcw,
-  ScanBarcode,
   Trash2,
   X,
 } from 'lucide-react';
@@ -41,13 +41,21 @@ import {
   getCategoriesForZone,
   getCategoryLabel,
 } from '../utils/gs1Barcode';
-import { Gs1BarcodeSvg } from './Gs1BarcodeSvg';
 
 const ZONE_CATEGORY_HINT: Record<WarehouseZoneId, string> = {
   normal: 'FIFO · hàng tiêu dùng, thời trang, điện tử',
   material: 'LIFO · nguyên vật liệu, bao bì',
   cold: 'FEFO · thực phẩm, dược phẩm (có hạn sử dụng)',
 };
+
+interface ProductSuggestion {
+  key: string;
+  name: string;
+  skuCode: string;
+  category: string;
+  count: number;
+  latestOrder: number;
+}
 
 interface PalletManagerTabProps {
   zoneId: WarehouseZoneId;
@@ -124,6 +132,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   const [filterStatus, setFilterStatus] = useState<
     'all' | 'in' | 'pending_putaway' | 'out' | 'expiring' | 'expired' | 'quarantine' | 'locked'
   >('all');
+  const [nameDropdownOpen, setNameDropdownOpen] = useState(false);
+  const nameComboRef = useRef<HTMLDivElement | null>(null);
 
   const zoneCategories = useMemo(() => getCategoriesForZone(zoneId), [zoneId]);
   const isCategoryOutsideZone = Boolean(
@@ -134,6 +144,65 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     () => pallets.map((p) => p.skuCode || '').filter(Boolean),
     [pallets]
   );
+
+  const productSuggestions = useMemo<ProductSuggestion[]>(() => {
+    const map = new Map<string, ProductSuggestion>();
+    pallets.forEach((p, idx) => {
+      const trimmedName = (p.name || '').trim();
+      if (!trimmedName) return;
+      const key = trimmedName.toLowerCase();
+      const order = typeof p.createdAtMs === 'number' ? p.createdAtMs : idx;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          key,
+          name: trimmedName,
+          skuCode: (p.skuCode || '').trim(),
+          category: (p.category || '').trim(),
+          count: 1,
+          latestOrder: order,
+        });
+      } else {
+        existing.count += 1;
+        if (order >= existing.latestOrder) {
+          existing.latestOrder = order;
+          existing.name = trimmedName;
+          if ((p.skuCode || '').trim()) existing.skuCode = p.skuCode!.trim();
+          if ((p.category || '').trim()) existing.category = p.category!.trim();
+        }
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.name.localeCompare(b.name, 'vi');
+    });
+  }, [pallets]);
+
+  const filteredProductSuggestions = useMemo(() => {
+    const q = name.trim().toLowerCase();
+    if (!q) return productSuggestions;
+    return productSuggestions.filter((opt) => opt.name.toLowerCase().includes(q));
+  }, [productSuggestions, name]);
+
+  useEffect(() => {
+    if (!nameDropdownOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (nameComboRef.current && !nameComboRef.current.contains(e.target as Node)) {
+        setNameDropdownOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setNameDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [nameDropdownOpen]);
 
   useEffect(() => {
     setEditId(null);
@@ -156,47 +225,40 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
       setExpiry('');
     }
     setDirectToRack(false);
+    setNameDropdownOpen(false);
     setPendingDeletePallet(null);
     setFormMsg(null);
   }, [zoneId]);
 
-  const gs1PreviewPayload = useMemo(
-    () =>
-      buildGs1128Payload({
-        skuCode: skuCode.trim() || generateSkuCode(category, name || 'SP', existingSkus),
-        categoryCode: category,
-        lotNumber:
-          lotNumber.trim() ||
-          generateStandardLotCode(
-            (productGroup.trim() || deriveProductGroup(name || category)).toUpperCase(),
-            mfgDate || dateIn || todayISO(),
-            1
-          ),
-        expiryDate: zoneId === 'cold' || editId ? expiry : '',
-        itemName: name,
-      }),
-    [skuCode, category, name, existingSkus, lotNumber, productGroup, mfgDate, dateIn, expiry, zoneId, editId]
-  );
-
-  const handleAutoGenerateSku = (overrideCat?: string) => {
+  const handleAutoGenerateSku = (overrideCat?: string, overrideName?: string) => {
     const cat = overrideCat || category;
-    const nextSku = generateSkuCode(cat, name || 'SP', existingSkus);
+    const itemNameForSku = (overrideName !== undefined ? overrideName : name) || 'SP';
+    const nextSku = generateSkuCode(cat, itemNameForSku, existingSkus);
     setSkuCode(nextSku);
     if (!productGroup.trim()) {
-      setProductGroup(deriveProductGroup(name || cat));
+      setProductGroup(deriveProductGroup((overrideName !== undefined ? overrideName : name) || cat));
     }
     return nextSku;
   };
 
-  const handleGenerateGs1 = () => {
-    const effSku = skuCode.trim() || handleAutoGenerateSku();
-    if (!lotNumber.trim()) {
-      handleAutoGenerateLot();
+  const handleSelectProductSuggestion = (opt: ProductSuggestion) => {
+    setName(opt.name);
+    setProductGroup(deriveProductGroup(opt.name));
+    const isCatValid = Boolean(
+      opt.category && zoneCategories.some((c) => c.code === opt.category)
+    );
+    const nextCat = isCatValid ? opt.category : category;
+    if (isCatValid) {
+      setCategory(opt.category);
     }
-    setFormMsg({
-      text: `Đã sinh Barcode GS1-128 cho SKU ${effSku}: ${gs1PreviewPayload.hri}`,
-      kind: 'ok',
-    });
+    if (opt.skuCode && isCatValid) {
+      setSkuCode(opt.skuCode);
+    } else if (!editId) {
+      handleAutoGenerateSku(nextCat, opt.name);
+    } else if (opt.skuCode) {
+      setSkuCode(opt.skuCode);
+    }
+    setNameDropdownOpen(false);
   };
 
   const generateNextCode = (): string => {
@@ -258,6 +320,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     setDocFiles({});
     setSealPhotos([]);
     setDirectToRack(false);
+    setNameDropdownOpen(false);
   };
 
   const handleToggleDoc = (docType: string) => {
@@ -748,13 +811,65 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
 
           <div className="sm:col-span-2">
             <label className="block text-[11px] text-[#64748b] mb-1">Tên sản phẩm</label>
-            <input
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="VD: Mì tôm Hảo Hảo"
-              className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
-            />
+            <div ref={nameComboRef} className="relative">
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setNameDropdownOpen(false);
+                  } else if (e.key === 'ArrowDown' && !nameDropdownOpen) {
+                    setNameDropdownOpen(true);
+                  }
+                }}
+                placeholder="VD: Mì tôm Hảo Hảo"
+                className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none pl-2.5 pr-8 py-2 text-xs text-[#0f172a]"
+              />
+              <button
+                type="button"
+                onClick={() => setNameDropdownOpen((prev) => !prev)}
+                aria-label="Chọn sản phẩm đã tạo"
+                aria-expanded={nameDropdownOpen}
+                className="absolute right-0 top-0 bottom-0 px-2 flex items-center justify-center text-[#64748b] hover:text-[#0f766e] cursor-pointer"
+              >
+                <ChevronDown
+                  className={`w-4 h-4 transition-transform ${
+                    nameDropdownOpen ? 'rotate-180 text-[#0f766e]' : ''
+                  }`}
+                />
+              </button>
+
+              {nameDropdownOpen && (
+                <div className="absolute z-30 left-0 right-0 mt-1 max-h-56 overflow-y-auto bg-[#f8fafc] border border-[#cbd5e1] shadow-md rounded">
+                  {filteredProductSuggestions.length > 0 ? (
+                    filteredProductSuggestions.map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => handleSelectProductSuggestion(opt)}
+                        className="w-full px-2.5 py-2 text-xs flex items-center justify-between gap-2 text-left hover:bg-[#0f766e]/10 focus:bg-[#0f766e]/10 focus:outline-none border-b border-[#e2e8f0] last:border-b-0 cursor-pointer"
+                      >
+                        <span className="font-semibold text-[#0f172a] truncate">
+                          {opt.name}
+                        </span>
+                        {opt.skuCode && (
+                          <span className="font-mono-tabular text-[11px] text-[#64748b] shrink-0">
+                            {opt.skuCode}
+                          </span>
+                        )}
+                      </button>
+                    ))
+                  ) : (
+                    <div className="px-2.5 py-2 text-xs text-[#64748b]">
+                      {productSuggestions.length === 0
+                        ? 'Chưa có sản phẩm nào.'
+                        : 'Không tìm thấy sản phẩm khớp.'}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           <div>
@@ -963,29 +1078,6 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
               className="w-full bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-2 text-xs text-[#0f172a]"
             />
           </div>
-        </div>
-
-        {/* Barcode GS1-128 Preview & Generator */}
-        <div className="bg-[#f8fafc] border border-[#dbe3ec] rounded-lg p-3.5 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-[#0f766e]">
-              Barcode chuẩn GS1-128 (FNC1 + Code 128C/B + Mod-103)
-            </div>
-            <button
-              type="button"
-              onClick={handleGenerateGs1}
-              className="bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold px-3 py-1 rounded text-xs inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <ScanBarcode className="w-3.5 h-3.5" />
-              Sinh Barcode GS1-128
-            </button>
-          </div>
-          <Gs1BarcodeSvg
-            payload={gs1PreviewPayload}
-            skuCode={skuCode || gs1PreviewPayload.segments.find((s) => s.ai === '241')?.value}
-            showBreakdown
-            showDownload
-          />
         </div>
 
         {/* Giao nhận & Giấy tờ */}
