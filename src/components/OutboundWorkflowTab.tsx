@@ -111,7 +111,8 @@ interface OutboundWorkflowTabProps {
 }
 
 function getPalletSkuKey(p: PalletRecord): string {
-  return (p.skuCode || '').trim().toUpperCase() || p.name.trim().toLowerCase();
+  const base = stripSkuSuffix((p.skuCode || '').trim().toUpperCase());
+  return base ? `${base}|${p.name.trim().toLowerCase()}` : p.name.trim().toLowerCase();
 }
 
 function formatRootCodeLabel(codes: string[]): string {
