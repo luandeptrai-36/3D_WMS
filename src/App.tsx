@@ -9,8 +9,10 @@ import {
   PalletMoveCommand,
   PalletRecord,
   StorageType,
+  WarehouseLayout,
   WarehouseParams,
   WarehouseZoneId,
+  ZoneStore,
 } from './types/warehouse';
 import {
   AUTO_SYNC_ZONE_LAYOUT,
@@ -47,15 +49,6 @@ import { ImageLightboxModal, PalletDetailModal } from './components/Modals';
 import { defaultCategoryForZone } from './utils/gs1Barcode';
 
 type ActiveTab = 'warehouse' | 'pallets' | 'wms' | 'cycle' | 'outbound' | 'io';
-
-interface ZoneStore {
-  params: WarehouseParams;
-  pallets: PalletRecord[];
-  ioRecords: IoRecord[];
-  asns: AsnRecord[];
-  cycleCounts: CycleCountTask[];
-  outboundOrders: OutboundOrder[];
-}
 
 const ZONE_ORDER: WarehouseZoneId[] = ['normal', 'material', 'cold'];
 const STORAGE_KEY_V2 = 'khovand3d_zones_v2';
@@ -153,6 +146,8 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
             abcForNormalize.classMap.get(cc.palletId) ??
             matchedPallet?.abcClass ??
             'C',
+          scope: cc.scope,
+          scopeZoneId: cc.scopeZoneId ?? zoneId,
         };
       })
     : createInitialCycleCountsForZone(zoneId);
@@ -392,12 +387,26 @@ export default function App() {
     return map;
   }, [outboundOrders]);
 
-  const layout = useMemo(() => computeLayout(params), [params]);
-
-  const slotAssignments = useMemo(
-    () => resolveSlotAssignments(pallets, layout.total),
-    [pallets, layout.total]
+  const layoutsByZone = useMemo<Record<WarehouseZoneId, WarehouseLayout>>(
+    () => ({
+      normal: computeLayout(zones.normal.params),
+      material: computeLayout(zones.material.params),
+      cold: computeLayout(zones.cold.params),
+    }),
+    [zones]
   );
+
+  const slotAssignmentsByZone = useMemo<Record<WarehouseZoneId, Map<string, number>>>(
+    () => ({
+      normal: resolveSlotAssignments(zones.normal.pallets, layoutsByZone.normal.total),
+      material: resolveSlotAssignments(zones.material.pallets, layoutsByZone.material.total),
+      cold: resolveSlotAssignments(zones.cold.pallets, layoutsByZone.cold.total),
+    }),
+    [zones, layoutsByZone]
+  );
+
+  const layout = layoutsByZone[zoneId];
+  const slotAssignments = slotAssignmentsByZone[zoneId];
 
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
 
@@ -1732,19 +1741,42 @@ export default function App() {
     setActiveTab('warehouse');
   };
 
-  const handleAddCycleCountBatch = (tasks: CycleCountTask[]) => {
+  const handleAddCycleCountBatch = (
+    tasks: CycleCountTask[],
+    targetZoneId: WarehouseZoneId = zoneId
+  ) => {
     if (tasks.length === 0) return;
-    setCycleCounts((prev) => [...tasks, ...prev]);
+    setZones((prevAll) => {
+      const zStore = prevAll[targetZoneId];
+      const nextAll = {
+        ...prevAll,
+        [targetZoneId]: {
+          ...zStore,
+          cycleCounts: [...tasks, ...zStore.cycleCounts],
+        },
+      };
+      zonesRef.current = nextAll;
+      return nextAll;
+    });
   };
 
-  const handleUpdateCycleCount = (task: CycleCountTask, adjustedQty?: number) => {
-    setCycleCounts((prev) => prev.map((c) => (c.id === task.id ? task : c)));
-    if (typeof adjustedQty === 'number' && task.palletId) {
-      const nowStr = nowLocalISO().replace('T', ' ');
-      const modeLabel =
-        task.countMode === 'full' ? 'kiểm kê toàn bộ' : 'kiểm kê luân phiên ABC';
-      setPallets((prev) =>
-        prev.map((p) =>
+  const handleUpdateCycleCount = (
+    task: CycleCountTask,
+    adjustedQty?: number,
+    targetZoneId?: WarehouseZoneId
+  ) => {
+    const effZone = targetZoneId ?? task.scopeZoneId ?? zoneId;
+    setZones((prevAll) => {
+      const zStore = prevAll[effZone];
+      const nextCycleCounts = zStore.cycleCounts.map((c) =>
+        c.id === task.id ? task : c
+      );
+      let nextPallets = zStore.pallets;
+      if (typeof adjustedQty === 'number' && task.palletId) {
+        const nowStr = nowLocalISO().replace('T', ' ');
+        const modeLabel =
+          task.countMode === 'full' ? 'kiểm kê toàn bộ' : 'kiểm kê luân phiên ABC';
+        nextPallets = zStore.pallets.map((p) =>
           p.id === task.palletId
             ? {
                 ...p,
@@ -1763,9 +1795,19 @@ export default function App() {
                 ],
               }
             : p
-        )
-      );
-    }
+        );
+      }
+      const nextAll = {
+        ...prevAll,
+        [effZone]: {
+          ...zStore,
+          cycleCounts: nextCycleCounts,
+          pallets: nextPallets,
+        },
+      };
+      zonesRef.current = nextAll;
+      return nextAll;
+    });
   };
 
   // Outbound Workflow Handlers (Quy trình xuất)
@@ -2017,15 +2059,22 @@ export default function App() {
     setZones(nextAll);
   };
 
-  const handleLocateIn3D = (palletId: string) => {
-    const sIdx = slotAssignments.get(palletId);
-    const pal = pallets.find((p) => p.id === palletId);
+  const handleLocateIn3D = (palletId: string, targetZoneId?: WarehouseZoneId) => {
+    const effZone = targetZoneId ?? zoneId;
+    if (effZone !== zoneId) {
+      handleSwitchZone(effZone);
+    }
+    const zLayout = layoutsByZone[effZone];
+    const zAssigns = slotAssignmentsByZone[effZone];
+    const zPallets = zonesRef.current[effZone].pallets;
+    const sIdx = zAssigns.get(palletId);
+    const pal = zPallets.find((p) => p.id === palletId);
     setActiveTab('warehouse');
-    if (typeof sIdx === 'number' && layout.total > 0 && pal) {
-      const { row, col, lvl } = slotIndexToRCL(sIdx, layout);
+    if (typeof sIdx === 'number' && zLayout.total > 0 && pal) {
+      const { row, col, lvl } = slotIndexToRCL(sIdx, zLayout);
       setSelectedPalletId(palletId);
       setHighlightedSlot(sIdx);
-      setHighlightedLabel(`${pal.code} · ${locLabel(row, col, lvl, zoneId)}`);
+      setHighlightedLabel(`${pal.code} · ${locLabel(row, col, lvl, effZone)}`);
       setFocusSlotRequest({ slotIndex: sIdx, nonce: Date.now() });
     }
   };
@@ -2386,14 +2435,13 @@ export default function App() {
 
       {activeTab === 'cycle' && (
         <CycleCountTab
-          zoneId={zoneId}
-          pallets={pallets}
-          cycleCounts={cycleCounts}
+          zones={zones}
+          layoutsByZone={layoutsByZone}
+          slotAssignmentsByZone={slotAssignmentsByZone}
+          currentZoneId={zoneId}
           onAddCycleCountBatch={handleAddCycleCountBatch}
           onUpdateCycleCount={handleUpdateCycleCount}
           onLocateIn3D={handleLocateIn3D}
-          layout={layout}
-          slotAssignments={slotAssignments}
         />
       )}
 

@@ -180,6 +180,17 @@ export interface CycleCountTask {
   abcClass?: AbcClass;
   slotIndex?: number;
   isSlot?: boolean;
+  scope?: 'zone' | 'all';
+  scopeZoneId?: WarehouseZoneId;
+}
+
+export interface ZoneStore {
+  params: WarehouseParams;
+  pallets: PalletRecord[];
+  ioRecords: IoRecord[];
+  asns: AsnRecord[];
+  cycleCounts: CycleCountTask[];
+  outboundOrders: OutboundOrder[];
 }
 
 export interface IoPalletSummary {

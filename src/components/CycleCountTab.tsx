@@ -1,54 +1,70 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AbcClass,
   CycleCountTask,
   PalletRecord,
   WarehouseLayout,
   WarehouseZoneId,
+  ZoneStore,
 } from '../types/warehouse';
 import {
-  DEFAULT_PARAMS,
   WAREHOUSE_ZONES,
   computeAbcClassification,
-  computeLayout,
   fmtDate,
   fmtVND,
   locLabel,
   nowLocalISO,
   palletStatus,
   rclToSlotIndex,
-  resolveSlotAssignments,
 } from '../utils/warehouseMath';
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   ClipboardCheck,
   Lock,
   MapPin,
   RotateCcw,
+  Search,
 } from 'lucide-react';
 
 interface CycleCountTabProps {
-  zoneId: WarehouseZoneId;
-  pallets: PalletRecord[];
-  cycleCounts: CycleCountTask[];
-  onAddCycleCountBatch: (tasks: CycleCountTask[]) => void;
-  onUpdateCycleCount: (task: CycleCountTask, adjustedQty?: number) => void;
-  onLocateIn3D: (palletId: string) => void;
-  layout?: WarehouseLayout;
-  slotAssignments?: Map<string, number>;
+  zones: Record<WarehouseZoneId, ZoneStore>;
+  layoutsByZone: Record<WarehouseZoneId, WarehouseLayout>;
+  slotAssignmentsByZone: Record<WarehouseZoneId, Map<string, number>>;
+  currentZoneId: WarehouseZoneId;
+  onAddCycleCountBatch: (
+    tasks: CycleCountTask[],
+    targetZoneId: WarehouseZoneId
+  ) => void;
+  onUpdateCycleCount: (
+    task: CycleCountTask,
+    adjustedQty?: number,
+    targetZoneId?: WarehouseZoneId
+  ) => void;
+  onLocateIn3D: (palletId: string, targetZoneId?: WarehouseZoneId) => void;
 }
 
-type SlotState = 'in_use' | 'empty' | 'expiring' | 'locked';
+type SlotState =
+  | 'in_use'
+  | 'empty'
+  | 'expiring'
+  | 'locked'
+  | 'pending_inbound'
+  | 'staged_outbound'
+  | 'qc_hold';
 
 interface WarehouseSlotEntry {
   key: string;
+  zoneId: WarehouseZoneId;
   slotIndex?: number;
   locationCode: string;
   pallet?: PalletRecord;
   abcClass?: AbcClass;
   slotState: SlotState;
+  statusLabel: string;
   isRackSlot: boolean;
+  isPendingWorkflow: boolean;
 }
 
 interface CountSessionSummary {
@@ -79,11 +95,14 @@ const ABC_BADGE_STYLE: Record<AbcClass, string> = {
   C: 'bg-[#f1f5f9] text-[#475569]',
 };
 
-const SLOT_STATE_META: Record<SlotState, { label: string; cls: string }> = {
-  in_use: { label: 'Đang dùng', cls: 'bg-[#ccfbf1] text-[#0f766e]' },
-  empty: { label: 'Trống', cls: 'bg-[#f1f5f9] text-[#475569]' },
-  expiring: { label: 'Cận hạn', cls: 'bg-[#ffedd5] text-[#c2410c]' },
-  locked: { label: 'Khóa', cls: 'bg-[#fee2e2] text-[#b91c1c]' },
+const SLOT_STATE_CLS: Record<SlotState, string> = {
+  in_use: 'bg-[#ccfbf1] text-[#0f766e]',
+  empty: 'bg-[#f1f5f9] text-[#475569]',
+  expiring: 'bg-[#ffedd5] text-[#c2410c]',
+  locked: 'bg-[#fee2e2] text-[#b91c1c]',
+  pending_inbound: 'bg-[#e0f2fe] text-[#075985]',
+  staged_outbound: 'bg-[#fef3c7] text-[#b45309]',
+  qc_hold: 'bg-[#fee2e2] text-[#b91c1c]',
 };
 
 const ABC_CADENCE_LABEL: Record<AbcClass, string> = {
@@ -94,14 +113,53 @@ const ABC_CADENCE_LABEL: Record<AbcClass, string> = {
 
 const ABC_ORDER: Record<AbcClass, number> = { A: 0, B: 1, C: 2 };
 
-function computeSlotState(pallet?: PalletRecord): SlotState {
-  if (!pallet) return 'empty';
-  if (pallet.slotLocked) return 'locked';
+function getPalletSlotMeta(
+  pallet: PalletRecord,
+  isPlacedOnRack: boolean
+): { slotState: SlotState; statusLabel: string; isPendingWorkflow: boolean } {
+  if (pallet.staged) {
+    return {
+      slotState: 'staged_outbound',
+      statusLabel: pallet.staged.doCode
+        ? `Chờ giao · ${pallet.staged.doCode}`
+        : 'Chờ giao',
+      isPendingWorkflow: true,
+    };
+  }
+  if (pallet.qcStatus === 'quarantine' || pallet.qcStatus === 'locked') {
+    return {
+      slotState: 'qc_hold',
+      statusLabel: 'Biệt trữ QC',
+      isPendingWorkflow: true,
+    };
+  }
+  if (pallet.putAwayVerified === false) {
+    return {
+      slotState: 'pending_inbound',
+      statusLabel: 'Chờ nhập kho',
+      isPendingWorkflow: true,
+    };
+  }
+  if (pallet.slotLocked && isPlacedOnRack) {
+    return {
+      slotState: 'locked',
+      statusLabel: 'Khóa',
+      isPendingWorkflow: false,
+    };
+  }
   const st = palletStatus(pallet);
   if (st.expiryState === 'expiring' || st.expiryState === 'expired') {
-    return 'expiring';
+    return {
+      slotState: 'expiring',
+      statusLabel: 'Cận hạn',
+      isPendingWorkflow: false,
+    };
   }
-  return 'in_use';
+  return {
+    slotState: 'in_use',
+    statusLabel: 'Đang dùng',
+    isPendingWorkflow: false,
+  };
 }
 
 function isEmptySlotTask(cc: CycleCountTask): boolean {
@@ -112,23 +170,214 @@ function isLegacyTask(cc: CycleCountTask): boolean {
   return typeof cc.slotIndex !== 'number' && !cc.isSlot;
 }
 
+function formatAuditorDisplay(auditor?: string): string {
+  const trimmed = (auditor || '').trim();
+  return trimmed || '—';
+}
+
+function buildZoneSlotEntries(
+  zId: WarehouseZoneId,
+  zStore: ZoneStore,
+  zLayout: WarehouseLayout,
+  zAssigns: Map<string, number>,
+  abcResult: ReturnType<typeof computeAbcClassification>
+): {
+  entries: WarehouseSlotEntry[];
+  rackTotal: number;
+  occupiedRack: number;
+  emptyRack: number;
+  expiringRack: number;
+  lockedRack: number;
+  pendingWorkflowCount: number;
+  outCount: number;
+} {
+  const slotToPallet = new Map<number, PalletRecord>();
+  const placedIds = new Set<string>();
+  const activePallets = zStore.pallets.filter((p) => !palletStatus(p).out);
+  const outCount = zStore.pallets.length - activePallets.length;
+
+  for (const p of activePallets) {
+    if (p.staged || p.putAwayVerified === false) continue;
+    const sIdx = zAssigns.get(p.id);
+    if (
+      typeof sIdx === 'number' &&
+      sIdx >= 0 &&
+      sIdx < zLayout.total &&
+      !slotToPallet.has(sIdx)
+    ) {
+      slotToPallet.set(sIdx, p);
+      placedIds.add(p.id);
+    }
+  }
+
+  const getAbc = (p: PalletRecord): AbcClass =>
+    abcResult.classMap.get(p.id) || p.abcClass || 'C';
+
+  const entries: WarehouseSlotEntry[] = [];
+  let occupiedRack = 0;
+  let emptyRack = 0;
+  let expiringRack = 0;
+  let lockedRack = 0;
+  let pendingWorkflowCount = 0;
+
+  for (let row = 0; row < zLayout.numRows; row++) {
+    for (let col = 0; col < zLayout.perRow; col++) {
+      for (let lvl = 0; lvl < zLayout.levels; lvl++) {
+        const sIdx = rclToSlotIndex(row, col, lvl, zLayout);
+        const pallet = slotToPallet.get(sIdx);
+        if (!pallet) {
+          emptyRack += 1;
+          entries.push({
+            key: `${zId}_slot_${sIdx}`,
+            zoneId: zId,
+            slotIndex: sIdx,
+            locationCode: locLabel(row, col, lvl, zId),
+            slotState: 'empty',
+            statusLabel: 'Trống',
+            isRackSlot: true,
+            isPendingWorkflow: false,
+          });
+        } else {
+          occupiedRack += 1;
+          const meta = getPalletSlotMeta(pallet, true);
+          if (meta.slotState === 'locked') lockedRack += 1;
+          else if (meta.slotState === 'expiring') expiringRack += 1;
+          if (meta.isPendingWorkflow) pendingWorkflowCount += 1;
+          entries.push({
+            key: `${zId}_slot_${sIdx}`,
+            zoneId: zId,
+            slotIndex: sIdx,
+            locationCode: locLabel(row, col, lvl, zId),
+            pallet,
+            abcClass: getAbc(pallet),
+            slotState: meta.slotState,
+            statusLabel: meta.statusLabel,
+            isRackSlot: true,
+            isPendingWorkflow: meta.isPendingWorkflow,
+          });
+        }
+      }
+    }
+  }
+
+  // Non-rack active pallets: unslotted in-stock, pending inbound, staged outbound
+  const nonRackActive = activePallets.filter((p) => !placedIds.has(p.id));
+  const pendingInboundList: PalletRecord[] = [];
+  const stagedOutboundList: PalletRecord[] = [];
+  const unslottedList: PalletRecord[] = [];
+
+  for (const p of nonRackActive) {
+    if (p.staged) {
+      stagedOutboundList.push(p);
+    } else if (p.putAwayVerified === false) {
+      pendingInboundList.push(p);
+    } else {
+      unslottedList.push(p);
+    }
+  }
+
+  for (const p of unslottedList) {
+    const meta = getPalletSlotMeta(p, false);
+    if (meta.isPendingWorkflow) pendingWorkflowCount += 1;
+    entries.push({
+      key: `${zId}_unslotted_${p.id}`,
+      zoneId: zId,
+      locationCode: 'Ngoài kệ',
+      pallet: p,
+      abcClass: getAbc(p),
+      slotState: meta.slotState,
+      statusLabel: meta.statusLabel,
+      isRackSlot: false,
+      isPendingWorkflow: meta.isPendingWorkflow,
+    });
+  }
+
+  for (const p of pendingInboundList) {
+    const meta = getPalletSlotMeta(p, false);
+    if (meta.isPendingWorkflow) pendingWorkflowCount += 1;
+    entries.push({
+      key: `${zId}_pending_${p.id}`,
+      zoneId: zId,
+      locationCode: 'Khu soạn hàng (chưa lên kệ)',
+      pallet: p,
+      abcClass: getAbc(p),
+      slotState: meta.slotState,
+      statusLabel: meta.statusLabel,
+      isRackSlot: false,
+      isPendingWorkflow: meta.isPendingWorkflow,
+    });
+  }
+
+  for (const p of stagedOutboundList) {
+    const meta = getPalletSlotMeta(p, false);
+    if (meta.isPendingWorkflow) pendingWorkflowCount += 1;
+    entries.push({
+      key: `${zId}_staged_${p.id}`,
+      zoneId: zId,
+      locationCode: 'Bãi xuất (chờ giao)',
+      pallet: p,
+      abcClass: getAbc(p),
+      slotState: meta.slotState,
+      statusLabel: meta.statusLabel,
+      isRackSlot: false,
+      isPendingWorkflow: meta.isPendingWorkflow,
+    });
+  }
+
+  return {
+    entries,
+    rackTotal: zLayout.total,
+    occupiedRack,
+    emptyRack,
+    expiringRack,
+    lockedRack,
+    pendingWorkflowCount,
+    outCount,
+  };
+}
+
 export const CycleCountTab: React.FC<CycleCountTabProps> = ({
-  zoneId,
-  pallets,
-  cycleCounts,
+  zones,
+  layoutsByZone,
+  slotAssignmentsByZone,
+  currentZoneId,
   onAddCycleCountBatch,
   onUpdateCycleCount,
   onLocateIn3D,
-  layout,
-  slotAssignments,
 }) => {
+  const zoneId = currentZoneId;
   const zoneMeta = WAREHOUSE_ZONES[zoneId];
+  const currentZone = zones[zoneId];
+  const pallets = currentZone.pallets;
+  const cycleCounts = currentZone.cycleCounts;
+  const layout = layoutsByZone[zoneId];
+  const slotAssignments = slotAssignmentsByZone[zoneId];
+
+  const [subTab, setSubTab] = useState<'batches' | 'history'>('batches');
+  const [completionNotice, setCompletionNotice] = useState<string | null>(null);
+  const [selectedHistorySessionId, setSelectedHistorySessionId] = useState<
+    string | null
+  >(null);
+  const [historyDateFrom, setHistoryDateFrom] = useState('');
+  const [historyDateTo, setHistoryDateTo] = useState('');
+  const [historyAuditorQuery, setHistoryAuditorQuery] = useState('');
+
+  const taskTableRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenSessionIdsRef = useRef<Set<string> | null>(null);
+  const prevZoneIdRef = useRef<WarehouseZoneId>(zoneId);
+
   const [countMode, setCountMode] = useState<'cycle' | 'full'>('cycle');
-  const [selectedAbcGroups, setSelectedAbcGroups] = useState<AbcClass[]>(['A', 'B', 'C']);
-  const [ccAuditor, setCcAuditor] = useState('Phạm Văn Minh');
+  const [selectedAbcGroups, setSelectedAbcGroups] = useState<AbcClass[]>([
+    'A',
+    'B',
+    'C',
+  ]);
+  const [ccAuditor, setCcAuditor] = useState('');
   const [skipUnfinishedPallets, setSkipUnfinishedPallets] = useState(false);
   const [includeEmptySlots, setIncludeEmptySlots] = useState(true);
-  const [ccCountInputs, setCcCountInputs] = useState<Record<string, string>>({});
+  const [ccCountInputs, setCcCountInputs] = useState<Record<string, string>>(
+    {}
+  );
 
   const [filterSession, setFilterSession] = useState<string>('all');
   const [filterAbc, setFilterAbc] = useState<'all' | AbcClass>('all');
@@ -140,16 +389,12 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     setFilterSession('all');
     setFilterAbc('all');
     setFilterStatus('all');
+    setSelectedHistorySessionId(null);
+    setHistoryDateFrom('');
+    setHistoryDateTo('');
+    setHistoryAuditorQuery('');
+    setCompletionNotice(null);
   }, [zoneId]);
-
-  const effLayout = useMemo(
-    () => layout ?? computeLayout(DEFAULT_PARAMS),
-    [layout]
-  );
-  const effSlotAssignments = useMemo(
-    () => slotAssignments ?? resolveSlotAssignments(pallets, effLayout.total),
-    [slotAssignments, pallets, effLayout.total]
-  );
 
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
 
@@ -159,115 +404,43 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     return map;
   }, [pallets]);
 
-  const inStockPallets = useMemo(
+  const activeZoneData = useMemo(
     () =>
-      pallets.filter(
-        (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
-      ),
-    [pallets]
+      buildZoneSlotEntries(zoneId, currentZone, layout, slotAssignments, abcResult),
+    [zoneId, currentZone, layout, slotAssignments, abcResult]
   );
 
-  const getPalletAbc = (p: PalletRecord): AbcClass =>
-    abcResult.classMap.get(p.id) || p.abcClass || 'C';
-
-  // Complete warehouse map in inspection walk order: dãy 01 -> cuối, khoang 01 -> cuối, tầng 01 -> cuối
-  const warehouseSlots = useMemo<WarehouseSlotEntry[]>(() => {
-    const slotToPallet = new Map<number, PalletRecord>();
-    const placedIds = new Set<string>();
-    for (const p of inStockPallets) {
-      const sIdx = effSlotAssignments.get(p.id);
-      if (typeof sIdx === 'number' && sIdx >= 0 && sIdx < effLayout.total && !slotToPallet.has(sIdx)) {
-        slotToPallet.set(sIdx, p);
-        placedIds.add(p.id);
-      }
+  // ABC counts for on-rack non-pending items in selected zone
+  const abcStats = useMemo(() => {
+    const counts: Record<AbcClass, { count: number; value: number }> = {
+      A: { count: 0, value: 0 },
+      B: { count: 0, value: 0 },
+      C: { count: 0, value: 0 },
+    };
+    let totalVal = 0;
+    for (const entry of activeZoneData.entries) {
+      if (!entry.pallet || entry.isPendingWorkflow) continue;
+      const cls = entry.abcClass || 'C';
+      const val = Math.max(0, (entry.pallet.qty || 0) * (entry.pallet.price || 0));
+      counts[cls].count += 1;
+      counts[cls].value += val;
+      totalVal += val;
     }
-
-    const entries: WarehouseSlotEntry[] = [];
-    for (let row = 0; row < effLayout.numRows; row++) {
-      for (let col = 0; col < effLayout.perRow; col++) {
-        for (let lvl = 0; lvl < effLayout.levels; lvl++) {
-          const sIdx = rclToSlotIndex(row, col, lvl, effLayout);
-          const pallet = slotToPallet.get(sIdx);
-          entries.push({
-            key: `slot_${sIdx}`,
-            slotIndex: sIdx,
-            locationCode: locLabel(row, col, lvl, zoneId),
-            pallet,
-            abcClass: pallet ? getPalletAbc(pallet) : undefined,
-            slotState: computeSlotState(pallet),
-            isRackSlot: true,
-          });
-        }
-      }
-    }
-
-    // Preserve any in-stock pallet not currently assigned to a rack slot
-    for (const p of inStockPallets) {
-      if (!placedIds.has(p.id)) {
-        entries.push({
-          key: `unslotted_${p.id}`,
-          slotIndex: undefined,
-          locationCode: 'Ngoài kệ',
-          pallet: p,
-          abcClass: getPalletAbc(p),
-          slotState: computeSlotState(p),
-          isRackSlot: false,
-        });
-      }
-    }
-
-    return entries;
-  }, [inStockPallets, effSlotAssignments, effLayout, zoneId, abcResult]);
-
-  // Warehouse slot-map KPI statistics
-  const mapStats = useMemo(() => {
-    let empty = 0;
-    let expiring = 0;
-    let locked = 0;
-    let occupiedRack = 0;
-    for (const entry of warehouseSlots) {
-      if (!entry.isRackSlot) continue;
-      if (!entry.pallet) {
-        empty += 1;
-      } else {
-        occupiedRack += 1;
-        if (entry.slotState === 'locked') locked += 1;
-        else if (entry.slotState === 'expiring') expiring += 1;
-      }
-    }
-    const total = effLayout.total;
-    const fillRatio = total > 0 ? (occupiedRack / total) * 100 : 0;
-    return { total, occupiedRack, empty, expiring, locked, fillRatio };
-  }, [warehouseSlots, effLayout.total]);
-
-  const excludedStats = useMemo(() => {
-    let pendingPutaway = 0;
-    let staged = 0;
-    let out = 0;
-    for (const p of pallets) {
-      if (palletStatus(p).out) {
-        out += 1;
-      } else if (p.staged) {
-        staged += 1;
-      } else if (p.putAwayVerified === false) {
-        pendingPutaway += 1;
-      }
-    }
-    return { pendingPutaway, staged, out };
-  }, [pallets]);
-
-  const unfinishedPalletIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const cc of cycleCounts) {
-      if (
-        cc.palletId &&
-        (cc.status === 'pending' || cc.status === 'variance_pending')
-      ) {
-        ids.add(cc.palletId);
-      }
-    }
-    return ids;
-  }, [cycleCounts]);
+    return {
+      A: {
+        count: counts.A.count,
+        valuePct: totalVal > 0 ? (counts.A.value / totalVal) * 100 : 0,
+      },
+      B: {
+        count: counts.B.count,
+        valuePct: totalVal > 0 ? (counts.B.value / totalVal) * 100 : 0,
+      },
+      C: {
+        count: counts.C.count,
+        valuePct: totalVal > 0 ? (counts.C.value / totalVal) * 100 : 0,
+      },
+    };
+  }, [activeZoneData]);
 
   const sessions = useMemo<CountSessionSummary[]>(() => {
     const map = new Map<string, CountSessionSummary>();
@@ -356,30 +529,85 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     return list;
   }, [cycleCounts, palletById]);
 
+  const { openSessions, completedSessions } = useMemo(() => {
+    const sortNewest = (a: CountSessionSummary, b: CountSessionSummary) => {
+      const cmp = (b.createdAt || '').localeCompare(a.createdAt || '');
+      if (cmp !== 0) return cmp;
+      return b.sessionId.localeCompare(a.sessionId);
+    };
+    const open = sessions.filter((s) => s.unfinishedCount > 0).sort(sortNewest);
+    const completed = sessions
+      .filter((s) => s.unfinishedCount === 0)
+      .sort(sortNewest);
+    return { openSessions: open, completedSessions: completed };
+  }, [sessions]);
+
+  const tasksBySession = useMemo(() => {
+    const map = new Map<string, CycleCountTask[]>();
+    for (const cc of cycleCounts) {
+      const sid = cc.sessionId || 'cc_lacuu';
+      const arr = map.get(sid);
+      if (arr) {
+        arr.push(cc);
+      } else {
+        map.set(sid, [cc]);
+      }
+    }
+    return map;
+  }, [cycleCounts]);
+
+  useEffect(() => {
+    const currentOpenIds = new Set(openSessions.map((s) => s.sessionId));
+    if (
+      prevZoneIdRef.current !== zoneId ||
+      prevOpenSessionIdsRef.current === null
+    ) {
+      prevZoneIdRef.current = zoneId;
+      prevOpenSessionIdsRef.current = currentOpenIds;
+      return;
+    }
+
+    const completedIdSet = new Set(completedSessions.map((s) => s.sessionId));
+    const newlyCompletedIds: string[] = [];
+    prevOpenSessionIdsRef.current.forEach((sid) => {
+      if (!currentOpenIds.has(sid) && completedIdSet.has(sid)) {
+        newlyCompletedIds.push(sid);
+      }
+    });
+
+    prevOpenSessionIdsRef.current = currentOpenIds;
+
+    if (newlyCompletedIds.length > 0) {
+      setCompletionNotice(
+        `Hoàn tất đợt kiểm kê ${newlyCompletedIds[0]} — đã chuyển vào Lịch sử kiểm kê`
+      );
+    }
+  }, [zoneId, openSessions, completedSessions]);
+
+  useEffect(() => {
+    if (!completionNotice) return;
+    const timer = window.setTimeout(() => {
+      setCompletionNotice(null);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [completionNotice]);
+
   const hasIncompleteFullSession = useMemo(
     () => sessions.some((s) => s.countMode === 'full' && s.unfinishedCount > 0),
     [sessions]
   );
 
-  // Matching occupied slots count BEFORE skipUnfinished filter
-  const modeMatchingOccupiedCount = useMemo(() => {
-    const groupSet = new Set(selectedAbcGroups);
-    return warehouseSlots.filter((entry) => {
-      if (!entry.pallet) return false;
-      if (countMode === 'full') return true;
-      return Boolean(entry.abcClass && groupSet.has(entry.abcClass));
-    }).length;
-  }, [warehouseSlots, countMode, selectedAbcGroups]);
-
-  // Exact preview targets in walk order (dãy -> khoang -> tầng)
+  // Target preview rows in both modes:
+  // - Cycle: on-rack pallets filtered by selectedAbcGroups + pending-workflow items (unless skipUnfinishedPallets)
+  // - Full: all occupied rack pallets + pending-workflow items (unless skipUnfinishedPallets) + empty rack slots (if includeEmptySlots)
   const targetSlots = useMemo<WarehouseSlotEntry[]>(() => {
     const groupSet = new Set(selectedAbcGroups);
-    return warehouseSlots.filter((entry) => {
+    return activeZoneData.entries.filter((entry) => {
       if (!entry.pallet) {
         return countMode === 'full' && includeEmptySlots && entry.isRackSlot;
       }
-      if (skipUnfinishedPallets && unfinishedPalletIds.has(entry.pallet.id)) {
-        return false;
+      if (entry.isPendingWorkflow) {
+        return !skipUnfinishedPallets;
       }
       if (countMode === 'cycle') {
         return Boolean(entry.abcClass && groupSet.has(entry.abcClass));
@@ -387,24 +615,28 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
       return true;
     });
   }, [
-    warehouseSlots,
+    activeZoneData,
     countMode,
     includeEmptySlots,
     selectedAbcGroups,
     skipUnfinishedPallets,
-    unfinishedPalletIds,
   ]);
 
-  const targetOccupiedCount = useMemo(
-    () => targetSlots.filter((s) => Boolean(s.pallet)).length,
+  const targetRackCount = useMemo(
+    () => targetSlots.filter((s) => Boolean(s.pallet) && !s.isPendingWorkflow).length,
     [targetSlots]
   );
-  const targetEmptyCount = targetSlots.length - targetOccupiedCount;
-
-  const skippedUnfinishedCount = Math.max(
-    0,
-    modeMatchingOccupiedCount - targetOccupiedCount
+  const targetPendingCount = useMemo(
+    () => targetSlots.filter((s) => Boolean(s.pallet) && s.isPendingWorkflow).length,
+    [targetSlots]
   );
+  const targetEmptyCount = useMemo(
+    () => targetSlots.filter((s) => !s.pallet).length,
+    [targetSlots]
+  );
+  const skippedPendingCount = skipUnfinishedPallets
+    ? activeZoneData.pendingWorkflowCount
+    : 0;
 
   const toggleAbcGroup = (cls: AbcClass) => {
     setSelectedAbcGroups((prev) =>
@@ -419,7 +651,11 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
         sid === sessionId &&
         (cc.status === 'pending' || cc.status === 'variance_pending')
       ) {
-        onUpdateCycleCount({ ...cc, status: 'cancelled' });
+        onUpdateCycleCount(
+          { ...cc, status: 'cancelled' },
+          undefined,
+          cc.scopeZoneId ?? zoneId
+        );
       }
     }
   };
@@ -451,11 +687,13 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
           sessionId,
           slotIndex: entry.slotIndex,
           isSlot: true,
-          note: 'Xác nhận vị trí trống theo sơ đồ kho (Full Count)',
+          scope: 'zone',
+          scopeZoneId: zoneId,
+          note: 'Xác nhận vị trí trống theo sơ đồ kho',
         };
       }
       const p = entry.pallet;
-      const cls = entry.abcClass || getPalletAbc(p);
+      const cls = entry.abcClass || 'C';
       return {
         id: `cc_${nowTs}_${idx}`,
         createdAt,
@@ -474,6 +712,8 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
         abcClass: cls,
         slotIndex: entry.slotIndex,
         isSlot: entry.isRackSlot,
+        scope: 'zone',
+        scopeZoneId: zoneId,
         note:
           countMode === 'full'
             ? 'Kiểm kê toàn bộ theo sơ đồ kho (đếm mù)'
@@ -481,10 +721,14 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
       };
     });
 
-    onAddCycleCountBatch(newTasks);
+    onAddCycleCountBatch(newTasks, zoneId);
+    setSubTab('batches');
     setFilterSession(sessionId);
     setFilterAbc('all');
     setFilterStatus('all');
+    window.requestAnimationFrame(() => {
+      taskTableRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
   };
 
   const handleSubmitBlindCount = (task: CycleCountTask) => {
@@ -492,19 +736,27 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     const val = parseFloat(raw);
     if (!Number.isFinite(val) || val < 0) return;
     const isMatch = val === task.bookQty;
-    onUpdateCycleCount({
-      ...task,
-      countedQty: val,
-      status: isMatch ? 'counted_match' : 'variance_pending',
-    });
+    onUpdateCycleCount(
+      {
+        ...task,
+        countedQty: val,
+        status: isMatch ? 'counted_match' : 'variance_pending',
+      },
+      undefined,
+      task.scopeZoneId ?? zoneId
+    );
   };
 
   const handleConfirmEmptySlot = (task: CycleCountTask) => {
-    onUpdateCycleCount({
-      ...task,
-      countedQty: 0,
-      status: 'counted_match',
-    });
+    onUpdateCycleCount(
+      {
+        ...task,
+        countedQty: 0,
+        status: 'counted_match',
+      },
+      undefined,
+      task.scopeZoneId ?? zoneId
+    );
   };
 
   const pendingCount = useMemo(
@@ -543,6 +795,11 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     targetSlots.length === 0 ||
     (countMode === 'full' && hasIncompleteFullSession);
 
+  const fillRatio =
+    activeZoneData.rackTotal > 0
+      ? (activeZoneData.occupiedRack / activeZoneData.rackTotal) * 100
+      : 0;
+
   return (
     <div className="max-w-[1440px] mx-auto px-5 py-6 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -551,137 +808,215 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
             Phiếu kiểm kê theo sơ đồ kho — {zoneMeta.label}
           </h2>
           <p className="text-xs text-[#64748b] mt-1">
-            Đi kiểm từng vị trí theo thứ tự sơ đồ (dãy → khoang → tầng) · Kiểm đếm mù (Blind Count) kết hợp phân loại ABC.
+            Đi kiểm từng vị trí theo thứ tự sơ đồ (dãy → khoang → tầng) và hàng đang chờ xử lý · Đếm mù kết hợp phân loại ABC.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-4 text-xs text-[#475569] font-mono-tabular">
           <span>
             Đợt: <b className="text-[#0f766e]">{sessions.length}</b>
           </span>
-          <span aria-hidden="true" className="text-[#cbd5e1]">·</span>
+          <span aria-hidden="true" className="text-[#cbd5e1]">
+            ·
+          </span>
           <span>
             Chờ đếm PDA: <b className="text-[#0f172a]">{pendingCount}</b>
           </span>
-          <span aria-hidden="true" className="text-[#cbd5e1]">·</span>
+          <span aria-hidden="true" className="text-[#cbd5e1]">
+            ·
+          </span>
           <span>
             Chênh lệch chờ duyệt:{' '}
-            <b className={variancePendingCount > 0 ? 'text-[#b45309]' : 'text-[#15803d]'}>
+            <b
+              className={
+                variancePendingCount > 0 ? 'text-[#b45309]' : 'text-[#15803d]'
+              }
+            >
               {variancePendingCount}
             </b>
           </span>
         </div>
       </div>
 
-      {/* Warehouse Map KPI Strip */}
+      {/* Sub-tab pill bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1 bg-white p-1 border border-[#dbe3ec]">
+          {(
+            [
+              ['batches', `Các đợt kiểm kê (${openSessions.length})`],
+              ['history', `Lịch sử kiểm kê (${completedSessions.length})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setSubTab(key)}
+              className={`px-3 py-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                subTab === key
+                  ? 'bg-[#0f766e] text-white font-semibold'
+                  : 'text-[#475569] hover:text-[#0f172a]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {completionNotice && (
+        <div className="bg-[#ecfdf5] border border-[#a7f3d0] text-[#065f46] px-4 py-2.5 rounded-lg text-xs font-medium flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+            <span>{completionNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSubTab('history');
+              setCompletionNotice(null);
+            }}
+            className="text-[#0f766e] font-semibold hover:underline whitespace-nowrap cursor-pointer"
+          >
+            Xem lịch sử
+          </button>
+        </div>
+      )}
+
+      {/* Warehouse Map KPI Strip (visible on both sub-tabs) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 border border-[#dbe3ec] bg-white divide-y sm:divide-y-0 sm:divide-x divide-[#e2e8f0]">
         <div className="p-4">
           <div className="text-xs text-[#64748b]">Số vị trí kệ</div>
           <div className="font-mono-tabular text-2xl font-semibold text-[#0f172a] mt-1">
-            {mapStats.total}
+            {activeZoneData.rackTotal}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-[#64748b]">Đang dùng</div>
           <div className="font-mono-tabular text-2xl font-semibold text-[#0f766e] mt-1">
-            {mapStats.occupiedRack}
+            {activeZoneData.occupiedRack}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-[#64748b]">Trống</div>
           <div className="font-mono-tabular text-2xl font-semibold text-[#475569] mt-1">
-            {mapStats.empty}
+            {activeZoneData.emptyRack}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-[#64748b]">Cận hạn</div>
           <div
             className={`font-mono-tabular text-2xl font-semibold mt-1 ${
-              mapStats.expiring > 0 ? 'text-[#c2410c]' : 'text-[#15803d]'
+              activeZoneData.expiringRack > 0 ? 'text-[#c2410c]' : 'text-[#15803d]'
             }`}
           >
-            {mapStats.expiring}
+            {activeZoneData.expiringRack}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-[#64748b]">Khóa</div>
           <div
             className={`font-mono-tabular text-2xl font-semibold mt-1 ${
-              mapStats.locked > 0 ? 'text-[#b91c1c]' : 'text-[#475569]'
+              activeZoneData.lockedRack > 0 ? 'text-[#b91c1c]' : 'text-[#475569]'
             }`}
           >
-            {mapStats.locked}
+            {activeZoneData.lockedRack}
           </div>
         </div>
         <div className="p-4">
           <div className="text-xs text-[#64748b]">% lấp đầy</div>
           <div className="font-mono-tabular text-2xl font-semibold text-[#0f766e] mt-1">
-            {mapStats.fillRatio.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%
+            {fillRatio.toLocaleString('vi-VN', { maximumFractionDigits: 1 })}%
           </div>
         </div>
       </div>
 
-      {/* Mode Selection + Session Creator + Preview */}
-      <CycleCountSessionCreator
-        countMode={countMode}
-        onChangeMode={setCountMode}
-        selectedAbcGroups={selectedAbcGroups}
-        onToggleAbcGroup={toggleAbcGroup}
-        onSelectAllAbc={() => setSelectedAbcGroups(['A', 'B', 'C'])}
-        onClearAllAbc={() => setSelectedAbcGroups([])}
-        abcResult={abcResult}
-        inStockCount={inStockPallets.length}
-        emptySlotCount={mapStats.empty}
-        hasIncompleteFullSession={hasIncompleteFullSession}
-        ccAuditor={ccAuditor}
-        onChangeAuditor={setCcAuditor}
-        skipUnfinishedPallets={skipUnfinishedPallets}
-        onToggleSkipUnfinished={setSkipUnfinishedPallets}
-        includeEmptySlots={includeEmptySlots}
-        onToggleIncludeEmptySlots={setIncludeEmptySlots}
-        targetSlots={targetSlots}
-        targetOccupiedCount={targetOccupiedCount}
-        targetEmptyCount={targetEmptyCount}
-        modeMatchingOccupiedCount={modeMatchingOccupiedCount}
-        skippedUnfinishedCount={skippedUnfinishedCount}
-        excludedStats={excludedStats}
-        isCreateDisabled={isCreateDisabled}
-        onCreateSession={handleCreateSession}
-      />
+      {subTab === 'batches' ? (
+        <>
+          {/* Mode Selection + Session Creator + Preview */}
+          <CycleCountSessionCreator
+            countMode={countMode}
+            onChangeMode={setCountMode}
+            selectedAbcGroups={selectedAbcGroups}
+            onToggleAbcGroup={toggleAbcGroup}
+            onSelectAllAbc={() => setSelectedAbcGroups(['A', 'B', 'C'])}
+            onClearAllAbc={() => setSelectedAbcGroups([])}
+            abcStats={abcStats}
+            occupiedRackCount={activeZoneData.occupiedRack}
+            pendingWorkflowCount={activeZoneData.pendingWorkflowCount}
+            emptySlotCount={activeZoneData.emptyRack}
+            hasIncompleteFullSession={hasIncompleteFullSession}
+            ccAuditor={ccAuditor}
+            onChangeAuditor={setCcAuditor}
+            skipUnfinishedPallets={skipUnfinishedPallets}
+            onToggleSkipUnfinished={setSkipUnfinishedPallets}
+            includeEmptySlots={includeEmptySlots}
+            onToggleIncludeEmptySlots={setIncludeEmptySlots}
+            targetSlots={targetSlots}
+            targetRackCount={targetRackCount}
+            targetPendingCount={targetPendingCount}
+            targetEmptyCount={targetEmptyCount}
+            skippedPendingCount={skippedPendingCount}
+            outCount={activeZoneData.outCount}
+            isCreateDisabled={isCreateDisabled}
+            onCreateSession={handleCreateSession}
+          />
 
-      {/* Sessions Overview */}
-      {sessions.length > 0 && (
-        <CycleCountSessionList
-          sessions={sessions}
-          activeSessionFilter={filterSession}
-          onSelectSession={(sid) =>
-            setFilterSession((prev) => (prev === sid ? 'all' : sid))
-          }
-          onCloseUnfinishedInSession={handleCloseUnfinishedInSession}
+          {/* Open Sessions Only */}
+          <CycleCountSessionList
+            sessions={openSessions}
+            activeSessionFilter={filterSession}
+            onSelectSession={(sid) =>
+              setFilterSession((prev) => (prev === sid ? 'all' : sid))
+            }
+            onCloseUnfinishedInSession={handleCloseUnfinishedInSession}
+          />
+
+          {/* Slot-Map Count Sheet Table & Filters */}
+          <div ref={taskTableRef}>
+            <CycleCountTaskTable
+              zoneId={zoneId}
+              sessions={sessions}
+              activeSession={activeSession}
+              tasks={filteredTasks}
+              totalTaskCount={cycleCounts.length}
+              palletById={palletById}
+              filterSession={filterSession}
+              filterAbc={filterAbc}
+              filterStatus={filterStatus}
+              onChangeFilterSession={setFilterSession}
+              onChangeFilterAbc={setFilterAbc}
+              onChangeFilterStatus={setFilterStatus}
+              ccCountInputs={ccCountInputs}
+              onChangeCountInput={(taskId, val) =>
+                setCcCountInputs((prev) => ({ ...prev, [taskId]: val }))
+              }
+              onSubmitBlindCount={handleSubmitBlindCount}
+              onConfirmEmptySlot={handleConfirmEmptySlot}
+              onUpdateCycleCount={onUpdateCycleCount}
+              onLocateIn3D={onLocateIn3D}
+            />
+          </div>
+        </>
+      ) : (
+        <CycleCountHistoryView
+          zoneLabel={zoneMeta.label}
+          sessions={completedSessions}
+          tasksBySession={tasksBySession}
+          palletById={palletById}
+          selectedSessionId={selectedHistorySessionId}
+          onSelectSession={setSelectedHistorySessionId}
+          dateFrom={historyDateFrom}
+          dateTo={historyDateTo}
+          auditorQuery={historyAuditorQuery}
+          onChangeDateFrom={setHistoryDateFrom}
+          onChangeDateTo={setHistoryDateTo}
+          onChangeAuditorQuery={setHistoryAuditorQuery}
+          onClearFilters={() => {
+            setHistoryDateFrom('');
+            setHistoryDateTo('');
+            setHistoryAuditorQuery('');
+          }}
         />
       )}
-
-      {/* Slot-Map Count Sheet Table & Filters */}
-      <CycleCountTaskTable
-        sessions={sessions}
-        activeSession={activeSession}
-        tasks={filteredTasks}
-        totalTaskCount={cycleCounts.length}
-        palletById={palletById}
-        filterSession={filterSession}
-        filterAbc={filterAbc}
-        filterStatus={filterStatus}
-        onChangeFilterSession={setFilterSession}
-        onChangeFilterAbc={setFilterAbc}
-        onChangeFilterStatus={setFilterStatus}
-        ccCountInputs={ccCountInputs}
-        onChangeCountInput={(taskId, val) =>
-          setCcCountInputs((prev) => ({ ...prev, [taskId]: val }))
-        }
-        onSubmitBlindCount={handleSubmitBlindCount}
-        onConfirmEmptySlot={handleConfirmEmptySlot}
-        onUpdateCycleCount={onUpdateCycleCount}
-        onLocateIn3D={onLocateIn3D}
-      />
     </div>
   );
 };
@@ -693,8 +1028,9 @@ interface SessionCreatorProps {
   onToggleAbcGroup: (cls: AbcClass) => void;
   onSelectAllAbc: () => void;
   onClearAllAbc: () => void;
-  abcResult: ReturnType<typeof computeAbcClassification>;
-  inStockCount: number;
+  abcStats: Record<AbcClass, { count: number; valuePct: number }>;
+  occupiedRackCount: number;
+  pendingWorkflowCount: number;
   emptySlotCount: number;
   hasIncompleteFullSession: boolean;
   ccAuditor: string;
@@ -704,11 +1040,11 @@ interface SessionCreatorProps {
   includeEmptySlots: boolean;
   onToggleIncludeEmptySlots: (v: boolean) => void;
   targetSlots: WarehouseSlotEntry[];
-  targetOccupiedCount: number;
+  targetRackCount: number;
+  targetPendingCount: number;
   targetEmptyCount: number;
-  modeMatchingOccupiedCount: number;
-  skippedUnfinishedCount: number;
-  excludedStats: { pendingPutaway: number; staged: number; out: number };
+  skippedPendingCount: number;
+  outCount: number;
   isCreateDisabled: boolean;
   onCreateSession: () => void;
 }
@@ -720,8 +1056,9 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
   onToggleAbcGroup,
   onSelectAllAbc,
   onClearAllAbc,
-  abcResult,
-  inStockCount,
+  abcStats,
+  occupiedRackCount,
+  pendingWorkflowCount,
   emptySlotCount,
   hasIncompleteFullSession,
   ccAuditor,
@@ -731,11 +1068,11 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
   includeEmptySlots,
   onToggleIncludeEmptySlots,
   targetSlots,
-  targetOccupiedCount,
+  targetRackCount,
+  targetPendingCount,
   targetEmptyCount,
-  modeMatchingOccupiedCount,
-  skippedUnfinishedCount,
-  excludedStats,
+  skippedPendingCount,
+  outCount,
   isCreateDisabled,
   onCreateSession,
 }) => {
@@ -753,14 +1090,14 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-semibold text-[#0f172a]">
-              Kiểm kê luân phiên (Cycle Count)
+              Kiểm kê luân phiên
             </span>
             <span className="text-[11px] font-semibold text-[#0f766e]">
               Kho vận hành bình thường
             </span>
           </div>
           <p className="text-xs text-[#475569] mt-1.5">
-            Lập phiếu theo các vị trí có pallet thuộc nhóm ABC đã chọn. Tần suất chuẩn: A 1 lần/tháng · B 1 lần/quý · C 1 lần/6 tháng.
+            Lập phiếu theo các vị trí có pallet thuộc nhóm ABC đã chọn và hàng đang chờ xử lý. Tần suất chuẩn: A 1 lần/tháng · B 1 lần/quý · C 1 lần/6 tháng.
           </p>
         </button>
 
@@ -775,14 +1112,14 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-semibold text-[#0f172a]">
-              Kiểm kê toàn bộ (Full Count)
+              Kiểm kê toàn bộ
             </span>
             <span className="text-[11px] font-semibold text-[#b45309]">
               Đóng băng nhập / xuất
             </span>
           </div>
           <p className="text-xs text-[#475569] mt-1.5">
-            Kiểm 100% vị trí có hàng ({inStockCount} pallet) theo sơ đồ kho, tùy chọn xác nhận luôn {emptySlotCount} ô trống.
+            Kiểm 100% vị trí có hàng ({occupiedRackCount} vị trí) và {pendingWorkflowCount} hàng chờ xử lý theo sơ đồ kho, tùy chọn xác nhận luôn {emptySlotCount} ô trống.
           </p>
         </button>
       </div>
@@ -801,7 +1138,9 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
               >
                 Chọn tất cả
               </button>
-              <span className="text-[#cbd5e1]" aria-hidden="true">·</span>
+              <span className="text-[#cbd5e1]" aria-hidden="true">
+                ·
+              </span>
               <button
                 type="button"
                 onClick={onClearAllAbc}
@@ -813,7 +1152,7 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {(['A', 'B', 'C'] as AbcClass[]).map((cls) => {
-              const stat = abcResult.summary[cls];
+              const stat = abcStats[cls];
               const active = selectedAbcGroups.includes(cls);
               return (
                 <button
@@ -862,7 +1201,7 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
                 Cảnh báo đóng băng kho trong thời gian kiểm kê toàn bộ
               </div>
               <p>
-                Vui lòng tạm dừng tiếp nhận ASN và xuất kho (Đơn xuất) cho tới khi toàn bộ phiếu Full Count được kiểm đếm hoàn tất.
+                Vui lòng tạm dừng tiếp nhận ASN và xuất kho (Đơn xuất) cho tới khi toàn bộ phiếu kiểm kê toàn bộ được kiểm đếm hoàn tất.
               </p>
               {hasIncompleteFullSession && (
                 <p className="font-semibold text-[#b91c1c]">
@@ -879,7 +1218,9 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
               onChange={(e) => onToggleIncludeEmptySlots(e.target.checked)}
               className="accent-[#0f766e]"
             />
-            <span>Kiểm luôn vị trí trống (xác nhận sơ đồ — {emptySlotCount} ô trống)</span>
+            <span>
+              Kiểm luôn vị trí trống (xác nhận sơ đồ — {emptySlotCount} ô trống)
+            </span>
           </label>
         </div>
       )}
@@ -889,14 +1230,14 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
         <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2">
             <label className="text-xs text-[#475569] whitespace-nowrap">
-              NV kiểm kê
+              Kiểm kê viên
             </label>
             <input
               type="text"
               value={ccAuditor}
               onChange={(e) => onChangeAuditor(e.target.value)}
-              placeholder="Nhân viên kiểm kê"
-              className="bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-1.5 text-xs text-[#0f172a] w-44"
+              placeholder="Nhập tên kiểm kê viên"
+              className="bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none px-2.5 py-1.5 text-xs text-[#0f172a] w-48"
             />
           </div>
 
@@ -907,7 +1248,7 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
               onChange={(e) => onToggleSkipUnfinished(e.target.checked)}
               className="accent-[#0f766e]"
             />
-            <span>Bỏ qua pallet đang có nhiệm vụ chưa xong</span>
+            <span>Bỏ qua hàng đang chờ xử lý</span>
           </label>
         </div>
 
@@ -934,20 +1275,25 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
           <div className="text-xs font-semibold text-[#0f172a]">
             Xem trước phiếu:{' '}
             <span className="font-mono-tabular text-[#0f766e]">
-              {targetSlots.length} vị trí · {targetOccupiedCount} có hàng · {targetEmptyCount} trống
+              {targetSlots.length} dòng · {targetRackCount} vị trí có hàng ·{' '}
+              {targetPendingCount} chờ xử lý
+              {countMode === 'full' ? ` · ${targetEmptyCount} ô trống` : ''}
+              {skippedPendingCount > 0
+                ? ` · ${skippedPendingCount} bị bỏ qua`
+                : ''}
             </span>
           </div>
           <div className="text-[11px] text-[#64748b]">
-            Tồn sổ sách chỉ hiện ở khâu lập kế hoạch; NV đếm mù trên PDA không thấy số này.
+            Tồn sổ sách chỉ hiện ở khâu lập kế hoạch; nhân viên đếm mù trên PDA không thấy số này.
           </div>
         </div>
 
         {targetSlots.length === 0 ? (
           <div className="border border-dashed border-[#cbd5e1] bg-[#f8fafc] px-4 py-3 text-xs text-[#64748b]">
-            {countMode === 'cycle' && selectedAbcGroups.length === 0
+            {countMode === 'cycle' &&
+            selectedAbcGroups.length === 0 &&
+            skipUnfinishedPallets
               ? 'Không có vị trí nào thoả nhóm đã chọn (chưa chọn nhóm A, B hoặc C).'
-              : skipUnfinishedPallets && modeMatchingOccupiedCount > 0
-              ? 'Tất cả pallet đang có nhiệm vụ kiểm chưa xong (tắt tùy chọn bỏ qua nếu muốn tạo lại).'
               : 'Không có vị trí nào thoả điều kiện kiểm kê hiện tại.'}
           </div>
         ) : (
@@ -964,7 +1310,6 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
               </thead>
               <tbody className="divide-y divide-[#e2e8f0]">
                 {targetSlots.map((entry) => {
-                  const stateMeta = SLOT_STATE_META[entry.slotState];
                   const p = entry.pallet;
                   return (
                     <tr key={entry.key} className="hover:bg-[#f8fafc]">
@@ -973,9 +1318,9 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
                       </td>
                       <td className="py-1.5 px-3 whitespace-nowrap">
                         <span
-                          className={`inline-block px-2 py-0.5 text-[11px] font-medium ${stateMeta.cls}`}
+                          className={`inline-block px-2 py-0.5 text-[11px] font-medium ${SLOT_STATE_CLS[entry.slotState]}`}
                         >
-                          {stateMeta.label}
+                          {entry.statusLabel}
                         </span>
                       </td>
                       <td className="py-1.5 px-3 text-[#0f172a]">
@@ -996,7 +1341,9 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
                             )}
                           </div>
                         ) : (
-                          <span className="text-[#64748b]">Ô trống — chờ xác nhận sơ đồ</span>
+                          <span className="text-[#64748b]">
+                            Ô trống — chờ xác nhận sơ đồ
+                          </span>
                         )}
                       </td>
                       <td className="py-1.5 px-3 font-mono-tabular text-[#475569] whitespace-nowrap">
@@ -1014,12 +1361,11 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
         )}
 
         <div className="text-[11px] text-[#64748b] font-mono-tabular">
-          Đang loại trừ khỏi đợt: {excludedStats.pendingPutaway} pallet chờ putaway chưa lên kệ ·{' '}
-          {excludedStats.staged} pallet đang chờ giao (bãi xuất) ·{' '}
-          {excludedStats.out} pallet đã xuất kho
-          {skipUnfinishedPallets && skippedUnfinishedCount > 0
-            ? ` · ${skippedUnfinishedCount} pallet bỏ qua do đang có nhiệm vụ chưa xong`
-            : ''}
+          Tổng hợp xem trước: {targetRackCount} vị trí có hàng ·{' '}
+          {targetPendingCount} hàng chờ xử lý
+          {countMode === 'full' ? ` · ${targetEmptyCount} ô trống` : ''} ·{' '}
+          {skippedPendingCount} chờ xử lý bị bỏ qua · Đã xuất kho (không kiểm):{' '}
+          {outCount} pallet
         </div>
       </div>
     </div>
@@ -1039,13 +1385,15 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
   onSelectSession,
   onCloseUnfinishedInSession,
 }) => {
-  const [confirmCloseSessionId, setConfirmCloseSessionId] = useState<string | null>(null);
+  const [confirmCloseSessionId, setConfirmCloseSessionId] = useState<
+    string | null
+  >(null);
 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold text-[#0f172a]">
-          Các đợt kiểm kê ({sessions.length})
+          Các đợt kiểm kê đang mở ({sessions.length})
         </h3>
         {activeSessionFilter !== 'all' && (
           <button
@@ -1058,6 +1406,12 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
         )}
       </div>
 
+      {sessions.length === 0 ? (
+        <div className="bg-white border border-dashed border-[#cbd5e1] rounded-xl px-5 py-6 text-center text-xs text-[#64748b]">
+          Hiện chưa có đợt kiểm kê nào đang mở. Tạo đợt mới ở phía trên hoặc xem các đợt đã hoàn tất tại mục{' '}
+          <span className="font-medium text-[#0f766e]">Lịch sử kiểm kê</span>.
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
         {sessions.map((s) => {
           const isActive = activeSessionFilter === s.sessionId;
@@ -1078,7 +1432,7 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
                       : 'bg-[#ccfbf1] text-[#0f766e]'
                   }`}
                 >
-                  {s.countMode === 'full' ? 'TOÀN BỘ' : 'LUÂN PHIÊN'}
+                  {s.countMode === 'full' ? 'Toàn bộ' : 'Luân phiên'}
                 </span>
                 <div className="flex items-center gap-1">
                   {s.abcClasses.map((cls) => (
@@ -1096,7 +1450,7 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
                 <div className="font-mono-tabular text-[#0f172a] font-medium">
                   {s.createdAt}
                 </div>
-                <div>NV kiểm kê: {s.auditor}</div>
+                <div>Kiểm kê viên: {formatAuditorDisplay(s.auditor)}</div>
                 <div className="font-mono-tabular text-[11px] text-[#64748b]">
                   {s.total} vị trí · {s.occupiedCount} có hàng · {s.emptyCount} trống
                 </div>
@@ -1106,7 +1460,9 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
                 <div className="flex items-center justify-between text-xs font-mono-tabular">
                   <span className="text-[#475569]">
                     Tiến độ: {s.done}/{activeTotal}
-                    {s.cancelledCount > 0 ? ` (Đã đóng: ${s.cancelledCount})` : ''}
+                    {s.cancelledCount > 0
+                      ? ` (Đã đóng: ${s.cancelledCount})`
+                      : ''}
                   </span>
                   <span className="font-semibold text-[#0f766e]">{s.pct}%</span>
                 </div>
@@ -1126,13 +1482,17 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
                   </div>
                   <div className="text-[#334155]">
                     Khớp: <b className="text-[#15803d]">{s.matchCount}</b> · Lệch:{' '}
-                    <b className={s.varianceCount > 0 ? 'text-[#b45309]' : 'text-[#15803d]'}>
+                    <b
+                      className={
+                        s.varianceCount > 0 ? 'text-[#b45309]' : 'text-[#15803d]'
+                      }
+                    >
                       {s.varianceCount}
                     </b>
                   </div>
                   <div className="text-[#475569]">
-                    Sổ sách: <b className="text-[#0f172a]">{s.totalBookQty}</b> · Thực tế:{' '}
-                    <b className="text-[#0f172a]">{s.totalCountedQty}</b>
+                    Sổ sách: <b className="text-[#0f172a]">{s.totalBookQty}</b> · Thực
+                    tế: <b className="text-[#0f172a]">{s.totalCountedQty}</b>
                   </div>
                   <div className="text-[#475569]">
                     Chênh lệch giá trị:{' '}
@@ -1141,7 +1501,9 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
                         s.varianceValue === 0 ? 'text-[#15803d]' : 'text-[#b45309]'
                       }
                     >
-                      {s.varianceValue > 0 ? `+${fmtVND(s.varianceValue)}` : fmtVND(s.varianceValue)}
+                      {s.varianceValue > 0
+                        ? `+${fmtVND(s.varianceValue)}`
+                        : fmtVND(s.varianceValue)}
                     </b>
                   </div>
                 </div>
@@ -1205,11 +1567,495 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
           );
         })}
       </div>
+      )}
+    </div>
+  );
+};
+
+interface HistoryViewProps {
+  zoneLabel: string;
+  sessions: CountSessionSummary[];
+  tasksBySession: Map<string, CycleCountTask[]>;
+  palletById: Map<string, PalletRecord>;
+  selectedSessionId: string | null;
+  onSelectSession: (sessionId: string | null) => void;
+  dateFrom: string;
+  dateTo: string;
+  auditorQuery: string;
+  onChangeDateFrom: (val: string) => void;
+  onChangeDateTo: (val: string) => void;
+  onChangeAuditorQuery: (val: string) => void;
+  onClearFilters: () => void;
+}
+
+function getSessionScopeLabel(
+  zoneLabel: string,
+  session: CountSessionSummary,
+  sessionTasks: CycleCountTask[]
+): string {
+  const modeLabel = session.countMode === 'full' ? 'Toàn bộ' : 'Luân phiên';
+  const hasSheetKind = sessionTasks.some(
+    (t) => 'sheetKind' in t && Boolean((t as { sheetKind?: string }).sheetKind)
+  );
+  if (!hasSheetKind) {
+    return `${zoneLabel} · ${modeLabel}`;
+  }
+  const hasProductSheet = sessionTasks.some(
+    (t) => (t as { sheetKind?: string }).sheetKind === 'product'
+  );
+  return `${zoneLabel} · ${modeLabel} · ${
+    hasProductSheet ? 'Theo sản phẩm' : 'Theo vị trí'
+  }`;
+}
+
+function formatMonthGroupHeading(ymKey: string): string {
+  if (/^\d{4}-\d{2}$/.test(ymKey)) {
+    const [year, month] = ymKey.split('-');
+    return `Tháng ${month}/${year}`;
+  }
+  return 'Khác';
+}
+
+const CycleCountHistoryView: React.FC<HistoryViewProps> = ({
+  zoneLabel,
+  sessions,
+  tasksBySession,
+  palletById,
+  selectedSessionId,
+  onSelectSession,
+  dateFrom,
+  dateTo,
+  auditorQuery,
+  onChangeDateFrom,
+  onChangeDateTo,
+  onChangeAuditorQuery,
+  onClearFilters,
+}) => {
+  const hasFilters =
+    Boolean(dateFrom) || Boolean(dateTo) || auditorQuery.trim().length > 0;
+
+  const filteredSessions = useMemo(() => {
+    const q = auditorQuery.trim().toLowerCase();
+    return sessions.filter((s) => {
+      const datePart = (s.createdAt || '').slice(0, 10);
+      if (dateFrom && datePart < dateFrom) return false;
+      if (dateTo && datePart > dateTo) return false;
+      if (q) {
+        const aud = formatAuditorDisplay(s.auditor).toLowerCase();
+        if (!aud.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [sessions, dateFrom, dateTo, auditorQuery]);
+
+  const monthGroups = useMemo(() => {
+    if (filteredSessions.length <= 20) return null;
+    const groups: Array<{ key: string; label: string; items: CountSessionSummary[] }> =
+      [];
+    const indexByKey = new Map<string, number>();
+    for (const s of filteredSessions) {
+      const rawYm = (s.createdAt || '').slice(0, 7);
+      const ymKey = /^\d{4}-\d{2}$/.test(rawYm) ? rawYm : 'other';
+      const existingIdx = indexByKey.get(ymKey);
+      if (existingIdx !== undefined) {
+        groups[existingIdx].items.push(s);
+      } else {
+        indexByKey.set(ymKey, groups.length);
+        groups.push({
+          key: ymKey,
+          label: formatMonthGroupHeading(ymKey),
+          items: [s],
+        });
+      }
+    }
+    return groups;
+  }, [filteredSessions]);
+
+  const selectedSession = useMemo(
+    () =>
+      selectedSessionId
+        ? sessions.find((s) => s.sessionId === selectedSessionId) || null
+        : null,
+    [sessions, selectedSessionId]
+  );
+
+  if (selectedSession) {
+    const detailTasks = tasksBySession.get(selectedSession.sessionId) || [];
+    const scopeLabel = getSessionScopeLabel(
+      zoneLabel,
+      selectedSession,
+      detailTasks
+    );
+
+    return (
+      <div className="bg-white border border-[#dbe3ec] rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onSelectSession(null)}
+            className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#0f172a] px-3 py-1.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 text-[#0f766e]" />
+            Quay lại danh sách
+          </button>
+
+          <span className="inline-flex items-center gap-1.5 bg-[#ccfbf1] text-[#0f766e] px-2.5 py-1 text-xs font-semibold">
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            Hoàn tất
+          </span>
+        </div>
+
+        <div className="bg-[#f8fafc] border border-[#dbe3ec] px-4 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div className="space-y-1">
+            <div className="font-semibold text-[#0f172a] flex flex-wrap items-center gap-2">
+              <span>{scopeLabel}</span>
+              {selectedSession.abcClasses.map((cls) => (
+                <span
+                  key={cls}
+                  className={`px-1.5 py-0 text-[10px] font-semibold font-mono-tabular ${ABC_BADGE_STYLE[cls]}`}
+                >
+                  {cls}
+                </span>
+              ))}
+            </div>
+            <div className="text-[#475569] font-mono-tabular">
+              Ngày tạo: <b className="text-[#0f172a]">{selectedSession.createdAt}</b>
+              {' · '}
+              Kiểm kê viên:{' '}
+              <span className="font-sans text-[#0f172a] font-medium">
+                {formatAuditorDisplay(selectedSession.auditor)}
+              </span>
+              {' · '}
+              <b className="text-[#0f766e]">
+                {selectedSession.total} dòng ({selectedSession.occupiedCount} có hàng ·{' '}
+                {selectedSession.emptyCount} trống)
+              </b>
+            </div>
+          </div>
+
+          <div className="font-mono-tabular text-[#334155] text-right space-y-0.5">
+            <div>
+              Khớp: <b className="text-[#15803d]">{selectedSession.matchCount}</b> ·
+              Lệch:{' '}
+              <b
+                className={
+                  selectedSession.varianceCount > 0
+                    ? 'text-[#b45309]'
+                    : 'text-[#15803d]'
+                }
+              >
+                {selectedSession.varianceCount}
+              </b>
+              {' · '}
+              SL sổ: <b>{selectedSession.totalBookQty}</b> · SL đếm:{' '}
+              <b>{selectedSession.totalCountedQty}</b>
+            </div>
+            <div>
+              Giá trị lệch:{' '}
+              <b
+                className={
+                  selectedSession.varianceValue === 0
+                    ? 'text-[#15803d]'
+                    : 'text-[#b45309]'
+                }
+              >
+                {selectedSession.varianceValue > 0
+                  ? `+${fmtVND(selectedSession.varianceValue)}`
+                  : fmtVND(selectedSession.varianceValue)}
+              </b>
+            </div>
+          </div>
+        </div>
+
+        <div className="text-[11px] text-[#64748b] flex items-center gap-1.5">
+          <Lock className="w-3 h-3" />
+          Chế độ chỉ đọc — phiếu kiểm kê đã hoàn tất, không thể nhập hoặc chỉnh sửa dữ liệu.
+        </div>
+
+        <div className="overflow-x-auto border border-[#dbe3ec]">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
+                <th className="py-2.5 px-3">Vị trí / Sản phẩm</th>
+                <th className="py-2.5 px-3 text-right">SL sổ</th>
+                <th className="py-2.5 px-3 text-right">SL đếm</th>
+                <th className="py-2.5 px-3 text-right">Lệch ±</th>
+                <th className="py-2.5 px-3">Trạng thái</th>
+                <th className="py-2.5 px-3">Người duyệt</th>
+                <th className="py-2.5 px-3">Ghi chú</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#e2e8f0]">
+              {detailTasks.map((cc) => {
+                const emptySlot = isEmptySlotTask(cc);
+                const pallet = cc.palletId
+                  ? palletById.get(cc.palletId)
+                  : undefined;
+                const diff =
+                  cc.countedQty !== null ? cc.countedQty - cc.bookQty : null;
+
+                return (
+                  <tr key={cc.id} className="hover:bg-[#f8fafc]">
+                    <td className="py-2.5 px-3">
+                      <div className="font-mono-tabular text-[#0f766e] font-semibold">
+                        {cc.locationCode}
+                      </div>
+                      {emptySlot ? (
+                        <div className="text-[11px] text-[#64748b]">
+                          Vị trí trống trên sơ đồ
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[#0f172a]">
+                          {pallet?.skuCode ? `${pallet.skuCode} · ` : ''}
+                          <span className="font-medium">{cc.itemName}</span>
+                          {cc.palletCode ? ` · ${cc.palletCode}` : ''}
+                          {cc.lotNumber && cc.lotNumber !== '—'
+                            ? ` · Lô ${cc.lotNumber}`
+                            : ''}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#0f172a]">
+                      {cc.bookQty}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#0f172a]">
+                      {cc.countedQty !== null ? cc.countedQty : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
+                      {diff === null ? (
+                        <span className="text-[#94a3b8]">—</span>
+                      ) : diff === 0 ? (
+                        <span className="text-[#15803d]">0</span>
+                      ) : (
+                        <span className="text-[#b45309] font-semibold">
+                          {diff > 0 ? `+${diff}` : diff}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      {cc.status === 'counted_match' && (
+                        <span className="text-[#15803d] font-medium">
+                          {emptySlot ? 'Khớp (Trống)' : 'Khớp sổ sách'}
+                        </span>
+                      )}
+                      {cc.status === 'approved' && (
+                        <span className="text-[#0284c7] font-medium">
+                          Đã phê duyệt điều chỉnh
+                        </span>
+                      )}
+                      {cc.status === 'cancelled' && (
+                        <span className="inline-block bg-[#f1f5f9] text-[#475569] px-2 py-0.5 text-[11px]">
+                          Đã đóng / Huỷ
+                        </span>
+                      )}
+                      {cc.status === 'pending' && (
+                        <span className="text-[#64748b]">Chờ đếm PDA</span>
+                      )}
+                      {cc.status === 'variance_pending' && (
+                        <span className="text-[#b45309]">Chênh lệch chờ duyệt</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
+                      {cc.status === 'approved' ? 'Quản lý kho' : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-[#475569]">
+                      {cc.note || '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  const renderSessionRows = (items: CountSessionSummary[]) => (
+    <div className="overflow-x-auto border border-[#dbe3ec] bg-white">
+      <table className="w-full border-collapse text-xs">
+        <thead>
+          <tr className="bg-[#f1f5f9] text-[#64748b] border-b border-[#dbe3ec] text-left">
+            <th className="py-2.5 px-3">Ngày tạo</th>
+            <th className="py-2.5 px-3">Phạm vi</th>
+            <th className="py-2.5 px-3">Người kiểm kê</th>
+            <th className="py-2.5 px-3 text-right">Tổng dòng</th>
+            <th className="py-2.5 px-3 text-right">Khớp</th>
+            <th className="py-2.5 px-3 text-right">Lệch</th>
+            <th className="py-2.5 px-3 text-right">Giá trị lệch</th>
+            <th className="py-2.5 px-3">Trạng thái</th>
+            <th className="py-2.5 px-3 text-right">Chi tiết</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[#e2e8f0]">
+          {items.map((s) => {
+            const sessionTasks = tasksBySession.get(s.sessionId) || [];
+            const scopeLabel = getSessionScopeLabel(zoneLabel, s, sessionTasks);
+            return (
+              <tr
+                key={s.sessionId}
+                onClick={() => onSelectSession(s.sessionId)}
+                className="hover:bg-[#0f766e]/[0.04] cursor-pointer"
+              >
+                <td className="py-2.5 px-3 font-mono-tabular text-[#0f172a] font-medium whitespace-nowrap">
+                  {s.createdAt}
+                </td>
+                <td className="py-2.5 px-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[#0f172a] font-medium">
+                      {scopeLabel}
+                    </span>
+                    {s.abcClasses.map((cls) => (
+                      <span
+                        key={cls}
+                        className={`px-1.5 py-0 text-[10px] font-semibold font-mono-tabular ${ABC_BADGE_STYLE[cls]}`}
+                      >
+                        {cls}
+                      </span>
+                    ))}
+                  </div>
+                </td>
+                <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
+                  {formatAuditorDisplay(s.auditor)}
+                </td>
+                <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap text-[#0f172a]">
+                  {s.total}
+                </td>
+                <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap font-semibold text-[#15803d]">
+                  {s.matchCount}
+                </td>
+                <td
+                  className={`py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap font-semibold ${
+                    s.varianceCount > 0 ? 'text-[#b45309]' : 'text-[#15803d]'
+                  }`}
+                >
+                  {s.varianceCount}
+                </td>
+                <td
+                  className={`py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap font-semibold ${
+                    s.varianceValue === 0 ? 'text-[#15803d]' : 'text-[#b45309]'
+                  }`}
+                >
+                  {s.varianceValue > 0
+                    ? `+${fmtVND(s.varianceValue)}`
+                    : fmtVND(s.varianceValue)}
+                </td>
+                <td className="py-2.5 px-3 whitespace-nowrap">
+                  <span className="inline-block bg-[#ccfbf1] text-[#0f766e] px-2 py-0.5 text-[11px] font-semibold">
+                    Hoàn tất
+                  </span>
+                </td>
+                <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectSession(s.sessionId);
+                    }}
+                    className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#0f766e] font-semibold px-2.5 py-1 text-[11px] cursor-pointer"
+                  >
+                    Xem chi tiết
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  return (
+    <div className="bg-white border border-[#dbe3ec] rounded-xl p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[#0f172a]">
+            Lịch sử kiểm kê ({filteredSessions.length}/{sessions.length})
+          </h3>
+          <p className="text-xs text-[#64748b] mt-0.5">
+            Chọn một đợt kiểm kê đã hoàn tất để xem chi tiết đối chiếu (chỉ đọc).
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="text-[#64748b]">Từ</span>
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => onChangeDateFrom(e.target.value)}
+              className="bg-[#f8fafc] border border-[#cbd5e1] px-2 py-1 text-xs text-[#0f172a] font-mono-tabular"
+            />
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="text-[#64748b]">Đến</span>
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => onChangeDateTo(e.target.value)}
+              className="bg-[#f8fafc] border border-[#cbd5e1] px-2 py-1 text-xs text-[#0f172a] font-mono-tabular"
+            />
+          </div>
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#94a3b8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={auditorQuery}
+              onChange={(e) => onChangeAuditorQuery(e.target.value)}
+              placeholder="Tìm theo người kiểm kê..."
+              className="bg-[#f8fafc] border border-[#cbd5e1] focus:border-[#0f766e] focus:outline-none pl-8 pr-2.5 py-1 text-xs text-[#0f172a] w-48"
+            />
+          </div>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] px-2.5 py-1 text-xs text-[#334155] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Xóa lọc
+            </button>
+          )}
+        </div>
+      </div>
+
+      {filteredSessions.length === 0 ? (
+        <div className="border border-dashed border-[#cbd5e1] bg-[#f8fafc] p-8 text-center space-y-2">
+          <div className="text-xs font-medium text-[#334155]">
+            {sessions.length === 0
+              ? 'Chưa có đợt kiểm kê nào hoàn tất.'
+              : 'Không tìm thấy đợt kiểm kê phù hợp với điều kiện tìm kiếm.'}
+          </div>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={onClearFilters}
+              className="text-xs text-[#0f766e] font-semibold hover:underline cursor-pointer"
+            >
+              Hiển thị tất cả lịch sử
+            </button>
+          )}
+        </div>
+      ) : monthGroups ? (
+        <div className="space-y-4">
+          {monthGroups.map((grp) => (
+            <div key={grp.key} className="space-y-2">
+              <div className="text-xs font-semibold text-[#0f766e] bg-[#f0fdfa] border border-[#ccfbf1] px-3 py-1.5">
+                {grp.label} ({grp.items.length} đợt)
+              </div>
+              {renderSessionRows(grp.items)}
+            </div>
+          ))}
+        </div>
+      ) : (
+        renderSessionRows(filteredSessions)
+      )}
     </div>
   );
 };
 
 interface TaskTableProps {
+  zoneId: WarehouseZoneId;
   sessions: CountSessionSummary[];
   activeSession: CountSessionSummary | null;
   tasks: CycleCountTask[];
@@ -1225,11 +2071,16 @@ interface TaskTableProps {
   onChangeCountInput: (taskId: string, val: string) => void;
   onSubmitBlindCount: (task: CycleCountTask) => void;
   onConfirmEmptySlot: (task: CycleCountTask) => void;
-  onUpdateCycleCount: (task: CycleCountTask, adjustedQty?: number) => void;
-  onLocateIn3D: (palletId: string) => void;
+  onUpdateCycleCount: (
+    task: CycleCountTask,
+    adjustedQty?: number,
+    targetZoneId?: WarehouseZoneId
+  ) => void;
+  onLocateIn3D: (palletId: string, targetZoneId?: WarehouseZoneId) => void;
 }
 
 const CycleCountTaskTable: React.FC<TaskTableProps> = ({
+  zoneId,
   sessions,
   activeSession,
   tasks,
@@ -1250,6 +2101,37 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
 }) => {
   const hasFilters =
     filterSession !== 'all' || filterAbc !== 'all' || filterStatus !== 'all';
+
+  const productTotalByKey = useMemo(() => {
+    const seenPalletIds = new Set<string>();
+    const byProduct = new Map<string, { unit: string; totalQty: number }>();
+
+    for (const cc of tasks) {
+      if (isEmptySlotTask(cc)) continue;
+      if (filterStatus !== 'cancelled' && cc.status === 'cancelled') continue;
+      if (filterSession === 'all' && cc.palletId) {
+        if (seenPalletIds.has(cc.palletId)) continue;
+        seenPalletIds.add(cc.palletId);
+      }
+
+      const pallet = cc.palletId ? palletById.get(cc.palletId) : undefined;
+      const itemName = (cc.itemName || pallet?.name || 'Chưa rõ tên hàng').trim();
+      const unit = (pallet?.unit || '').trim();
+      const key = `${itemName.toLowerCase()}|${unit.toLowerCase()}`;
+
+      const existing = byProduct.get(key);
+      if (existing) {
+        existing.totalQty += cc.bookQty || 0;
+      } else {
+        byProduct.set(key, {
+          unit,
+          totalQty: cc.bookQty || 0,
+        });
+      }
+    }
+
+    return byProduct;
+  }, [tasks, palletById, filterSession, filterStatus]);
 
   return (
     <div className="bg-white border border-[#dbe3ec] rounded-xl p-5 space-y-4">
@@ -1272,7 +2154,8 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
             <option value="all">Tất cả đợt kiểm kê</option>
             {sessions.map((s) => (
               <option key={s.sessionId} value={s.sessionId}>
-                {s.countMode === 'full' ? 'Toàn bộ' : 'Luân phiên'} · {s.createdAt} ({s.total} vị trí)
+                {s.countMode === 'full' ? 'Toàn bộ' : 'Luân phiên'} · {s.createdAt}{' '}
+                ({s.total} vị trí)
               </option>
             ))}
           </select>
@@ -1326,15 +2209,21 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
           <div className="space-y-0.5">
             <div className="font-semibold text-[#0f172a]">
               Đầu phiếu đợt{' '}
-              {activeSession.countMode === 'full' ? 'Kiểm kê toàn bộ' : 'Kiểm kê luân phiên ABC'}
+              {activeSession.countMode === 'full'
+                ? 'Kiểm kê toàn bộ'
+                : 'Kiểm kê luân phiên ABC'}
             </div>
             <div className="text-[#475569] font-mono-tabular">
-              NV kiểm kê: <span className="font-sans text-[#0f172a] font-medium">{activeSession.auditor}</span>
+              Kiểm kê viên:{' '}
+              <span className="font-sans text-[#0f172a] font-medium">
+                {formatAuditorDisplay(activeSession.auditor)}
+              </span>
               {' · '}
               {activeSession.createdAt}
               {' · '}
               <b className="text-[#0f766e]">
-                {activeSession.total} vị trí · {activeSession.occupiedCount} có hàng · {activeSession.emptyCount} trống
+                {activeSession.total} vị trí · {activeSession.occupiedCount} có hàng ·{' '}
+                {activeSession.emptyCount} trống
               </b>
             </div>
           </div>
@@ -1342,16 +2231,30 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
           {activeSession.isCompleted && (
             <div className="font-mono-tabular text-[#334155] text-right">
               <div>
-                Khớp: <b className="text-[#15803d]">{activeSession.matchCount}</b> · Lệch:{' '}
-                <b className={activeSession.varianceCount > 0 ? 'text-[#b45309]' : 'text-[#15803d]'}>
+                Khớp: <b className="text-[#15803d]">{activeSession.matchCount}</b> ·
+                Lệch:{' '}
+                <b
+                  className={
+                    activeSession.varianceCount > 0
+                      ? 'text-[#b45309]'
+                      : 'text-[#15803d]'
+                  }
+                >
                   {activeSession.varianceCount}
                 </b>
                 {' · '}
-                Sổ sách: <b>{activeSession.totalBookQty}</b> vs Thực tế: <b>{activeSession.totalCountedQty}</b>
+                Sổ sách: <b>{activeSession.totalBookQty}</b> vs Thực tế:{' '}
+                <b>{activeSession.totalCountedQty}</b>
               </div>
               <div>
                 Giá trị chênh lệch:{' '}
-                <b className={activeSession.varianceValue === 0 ? 'text-[#15803d]' : 'text-[#b45309]'}>
+                <b
+                  className={
+                    activeSession.varianceValue === 0
+                      ? 'text-[#15803d]'
+                      : 'text-[#b45309]'
+                  }
+                >
                   {activeSession.varianceValue > 0
                     ? `+${fmtVND(activeSession.varianceValue)}`
                     : fmtVND(activeSession.varianceValue)}
@@ -1390,7 +2293,9 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                 <th className="py-2.5 px-3">Trạng thái</th>
                 <th className="py-2.5 px-3">SKU · Tên hàng</th>
                 <th className="py-2.5 px-3">HSD</th>
+                <th className="py-2.5 px-3">Kiểm kê viên</th>
                 <th className="py-2.5 px-3 text-right">Tồn hệ thống</th>
+                <th className="py-2.5 px-3 text-right">Tổng số lượng</th>
                 <th className="py-2.5 px-3 text-right">Đếm thực tế (PDA)</th>
                 <th className="py-2.5 px-3">Chênh lệch</th>
                 <th className="py-2.5 px-3">Thao tác</th>
@@ -1401,21 +2306,51 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                 const isPending = cc.status === 'pending';
                 const emptySlot = isEmptySlotTask(cc);
                 const legacy = isLegacyTask(cc);
-                const pallet = cc.palletId ? palletById.get(cc.palletId) : undefined;
-                const slotState: SlotState = emptySlot
-                  ? 'empty'
-                  : computeSlotState(pallet);
-                const stateMeta = emptySlot
-                  ? SLOT_STATE_META.empty
-                  : pallet
-                  ? SLOT_STATE_META[slotState]
-                  : SLOT_STATE_META.in_use;
+                const pallet = cc.palletId
+                  ? palletById.get(cc.palletId)
+                  : undefined;
+
+                let stateCls = SLOT_STATE_CLS.in_use;
+                let stateLabel = 'Đang dùng';
+                if (emptySlot) {
+                  stateCls = SLOT_STATE_CLS.empty;
+                  stateLabel = 'Trống';
+                } else if (pallet) {
+                  if (palletStatus(pallet).out) {
+                    stateCls = 'bg-[#f1f5f9] text-[#475569]';
+                    stateLabel = 'Đã xuất';
+                  } else {
+                    const meta = getPalletSlotMeta(
+                      pallet,
+                      typeof cc.slotIndex === 'number'
+                    );
+                    stateCls = SLOT_STATE_CLS[meta.slotState];
+                    stateLabel = meta.statusLabel;
+                  }
+                }
+
                 const diff =
                   cc.countedQty !== null ? cc.countedQty - cc.bookQty : null;
                 const cls: AbcClass | undefined = emptySlot
                   ? undefined
                   : cc.abcClass || 'C';
-                const expiryState = pallet ? palletStatus(pallet).expiryState : 'none';
+                const expiryState = pallet
+                  ? palletStatus(pallet).expiryState
+                  : 'none';
+                const ownerZoneId = cc.scopeZoneId ?? zoneId;
+                const itemNameKey = (
+                  cc.itemName ||
+                  pallet?.name ||
+                  'Chưa rõ tên hàng'
+                )
+                  .trim()
+                  .toLowerCase();
+                const unitKey = (pallet?.unit || '').trim().toLowerCase();
+                const productSummary =
+                  !emptySlot &&
+                  !(filterStatus !== 'cancelled' && cc.status === 'cancelled')
+                    ? productTotalByKey.get(`${itemNameKey}|${unitKey}`)
+                    : undefined;
 
                 return (
                   <tr key={cc.id} className="hover:bg-[#0f766e]/[0.04]">
@@ -1425,9 +2360,9 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <span
-                          className={`inline-block px-2 py-0.5 text-[11px] font-medium ${stateMeta.cls}`}
+                          className={`inline-block px-2 py-0.5 text-[11px] font-medium ${stateCls}`}
                         >
-                          {stateMeta.label}
+                          {stateLabel}
                         </span>
                         {legacy && (
                           <span className="text-[10px] font-medium text-[#64748b] bg-[#f1f5f9] px-1.5 py-0.5">
@@ -1438,7 +2373,9 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                     </td>
                     <td className="py-2.5 px-3">
                       {emptySlot ? (
-                        <span className="text-[#64748b]">Vị trí trống trên sơ đồ</span>
+                        <span className="text-[#64748b]">
+                          Vị trí trống trên sơ đồ
+                        </span>
                       ) : (
                         <div className="space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -1488,13 +2425,26 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                         <span className="text-[#94a3b8]">—</span>
                       )}
                     </td>
+                    <td className="py-2.5 px-3 text-[#475569] whitespace-nowrap">
+                      {formatAuditorDisplay(cc.auditor)}
+                    </td>
                     <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
                       {isPending && !emptySlot ? (
                         <span className="text-[#64748b] inline-flex items-center gap-1">
-                          <Lock className="w-3 h-3" /> Ẩn (Blind)
+                          <Lock className="w-3 h-3" /> Đã ẩn (đếm mù)
                         </span>
                       ) : (
                         cc.bookQty
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono-tabular text-right font-semibold text-[#0f766e] whitespace-nowrap">
+                      {productSummary ? (
+                        <>
+                          {productSummary.totalQty.toLocaleString('vi-VN')}
+                          {productSummary.unit ? ` ${productSummary.unit}` : ''}
+                        </>
+                      ) : (
+                        <span className="text-[#94a3b8] font-normal">—</span>
                       )}
                     </td>
                     <td className="py-2.5 px-3 font-mono-tabular text-right whitespace-nowrap">
@@ -1512,7 +2462,9 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                             type="number"
                             min={0}
                             value={ccCountInputs[cc.id] ?? ''}
-                            onChange={(e) => onChangeCountInput(cc.id, e.target.value)}
+                            onChange={(e) =>
+                              onChangeCountInput(cc.id, e.target.value)
+                            }
                             placeholder="Nhập SL..."
                             className="w-20 bg-[#f8fafc] border border-[#cbd5e1] px-2 py-1 text-right text-xs font-mono-tabular text-[#0f172a]"
                           />
@@ -1567,7 +2519,8 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                               onClick={() =>
                                 onUpdateCycleCount(
                                   { ...cc, status: 'approved' },
-                                  cc.countedQty ?? undefined
+                                  cc.countedQty ?? undefined,
+                                  ownerZoneId
                                 )
                               }
                               className="bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1 text-[11px] whitespace-nowrap cursor-pointer"
@@ -1578,7 +2531,7 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                         {cc.palletId ? (
                           <button
                             type="button"
-                            onClick={() => onLocateIn3D(cc.palletId)}
+                            onClick={() => onLocateIn3D(cc.palletId, ownerZoneId)}
                             className="bg-[#f8fafc] hover:bg-[#e2e8f0] border border-[#cbd5e1] text-[#334155] px-2 py-1 text-[11px] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                             title="Định vị trên Kho 3D"
                           >
