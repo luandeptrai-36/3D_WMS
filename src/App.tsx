@@ -1739,7 +1739,7 @@ export default function App() {
 
   const handleUpdateCycleCount = (task: CycleCountTask, adjustedQty?: number) => {
     setCycleCounts((prev) => prev.map((c) => (c.id === task.id ? task : c)));
-    if (typeof adjustedQty === 'number') {
+    if (typeof adjustedQty === 'number' && task.palletId) {
       const nowStr = nowLocalISO().replace('T', ' ');
       const modeLabel =
         task.countMode === 'full' ? 'kiểm kê toàn bộ' : 'kiểm kê luân phiên ABC';
@@ -2102,17 +2102,6 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('cycle')}
-            className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeTab === 'cycle'
-                ? 'border-[#0f766e] text-[#0f766e]'
-                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
-            }`}
-          >
-            Kiểm Kê
-          </button>
-          <button
-            type="button"
             onClick={() => setActiveTab('outbound')}
             className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === 'outbound'
@@ -2121,6 +2110,17 @@ export default function App() {
             }`}
           >
             Quy trình xuất
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('cycle')}
+            className={`py-4 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === 'cycle'
+                ? 'border-[#0f766e] text-[#0f766e]'
+                : 'border-transparent text-[#64748b] hover:text-[#0f172a]'
+            }`}
+          >
+            Kiểm kê
           </button>
           <button
             type="button"

@@ -172,12 +172,14 @@ export interface CycleCountTask {
   locationCode: string;
   bookQty: number;
   countedQty: number | null;
-  status: 'pending' | 'counted_match' | 'variance_pending' | 'approved';
+  status: 'pending' | 'counted_match' | 'variance_pending' | 'approved' | 'cancelled';
   auditor: string;
   note: string;
   countMode?: 'cycle' | 'full';
   sessionId?: string;
   abcClass?: AbcClass;
+  slotIndex?: number;
+  isSlot?: boolean;
 }
 
 export interface IoPalletSummary {
