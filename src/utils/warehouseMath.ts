@@ -1894,7 +1894,7 @@ export async function fileToDataURLCompressed(
 }
 
 export const DEFAULT_PARAMS: WarehouseParams = {
-  orientation: 'length',
+  orientation: 'width',
   L: 36,
   W: 22,
   H: 8,
@@ -1907,6 +1907,28 @@ export const DEFAULT_PARAMS: WarehouseParams = {
   wallGap: 0.5,
   wgtPerPallet: 500,
   volPerPallet: 1.8,
+};
+
+export const MATERIAL_ZONE_PARAMS: WarehouseParams = {
+  orientation: 'width',
+  L: 40.5,
+  W: 34,
+  H: 8.5,
+  plL: 1.2,
+  plW: 1.1,
+  plH: 1.6,
+  aisle: 3.0,
+  lvlGap: 0.3,
+  topGap: 0.7,
+  wallGap: 0.5,
+  wgtPerPallet: 500,
+  volPerPallet: 1.8,
+};
+
+export const DEFAULT_PARAMS_BY_ZONE: Record<WarehouseZoneId, WarehouseParams> = {
+  normal: { ...DEFAULT_PARAMS },
+  material: { ...MATERIAL_ZONE_PARAMS },
+  cold: { ...DEFAULT_PARAMS },
 };
 
 export function createInitialPalletsForZone(zoneId: WarehouseZoneId): PalletRecord[] {

@@ -514,7 +514,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
               name="orient"
               checked={params.orientation === 'length'}
               onChange={() => setOrient('length')}
-              className="mt-0.5 accent-[#0f766e]"
+              className="mt-0.5 accent-[#0f766e] cursor-pointer"
             />
             <span className="text-xs leading-snug">
               <span className="block font-semibold text-[#0f172a]">Theo chiều dài (L)</span>
@@ -536,7 +536,7 @@ export const WarehouseSidebar: React.FC<WarehouseSidebarProps> = ({
               name="orient"
               checked={params.orientation === 'width'}
               onChange={() => setOrient('width')}
-              className="mt-0.5 accent-[#0f766e]"
+              className="mt-0.5 accent-[#0f766e] cursor-pointer"
             />
             <span className="text-xs leading-snug">
               <span className="block font-semibold text-[#0f172a]">Theo chiều rộng (W)</span>

@@ -645,7 +645,8 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  // Summary KPIs
+  // Summary KPIs (only unshipped pallets in warehouse)
+  let totalActive = 0;
   let totalWeight = 0;
   let totalValue = 0;
   let totalIn = 0;
@@ -653,10 +654,12 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
   let totalExpired = 0;
   for (const p of pallets) {
     const st = palletStatus(p);
+    if (st.out) continue;
+    totalActive++;
     if (p.putAwayVerified !== false && !p.staged) {
       totalWeight += (p.qty || 0) * (p.unitWeight || 0);
       totalValue += (p.qty || 0) * (p.price || 0);
-      if (!st.out) totalIn++;
+      totalIn++;
       if (p.expiry && st.expiryState === 'expiring') totalExpiring++;
       if (p.expiry && st.expiryState === 'expired') totalExpired++;
     }
@@ -723,7 +726,7 @@ export const PalletManagerTab: React.FC<PalletManagerTabProps> = ({
         <div className="p-4">
           <div className="text-xs text-[#64748b]">Tổng số pallet</div>
           <div className="font-mono-tabular text-2xl font-semibold text-[#0f766e] mt-1">
-            {pallets.length}
+            {totalActive}
           </div>
         </div>
         <div className="p-4">

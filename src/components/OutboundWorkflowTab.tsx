@@ -3186,6 +3186,11 @@ export const OutboundWorkflowTab: React.FC<OutboundWorkflowTabProps> = ({
                                 {ord.approvedAt ? ` lúc ${ord.approvedAt}` : ''}
                               </div>
                             )}
+                            {ord.status === 'cancelled' && ord.rejectReason && (
+                              <div className="text-[10px] text-[#b91c1c] mt-0.5 whitespace-nowrap">
+                                Lý do: {ord.rejectReason}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
                             <div className="flex items-center gap-1.5">

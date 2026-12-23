@@ -171,6 +171,7 @@ export interface CycleCountTask {
   itemName: string;
   locationCode: string;
   bookQty: number;
+  unitPrice?: number;
   countedQty: number | null;
   status: 'pending' | 'counted_match' | 'variance_pending' | 'approved' | 'cancelled';
   auditor: string;

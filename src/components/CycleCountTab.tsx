@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AbcClass,
   CycleCountTask,
@@ -374,7 +374,7 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
   ]);
   const [ccAuditor, setCcAuditor] = useState('');
   const [skipUnfinishedPallets, setSkipUnfinishedPallets] = useState(false);
-  const [includeEmptySlots, setIncludeEmptySlots] = useState(true);
+  const [includeEmptySlots, setIncludeEmptySlots] = useState(false);
   const [ccCountInputs, setCcCountInputs] = useState<Record<string, string>>(
     {}
   );
@@ -398,11 +398,72 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
 
   const abcResult = useMemo(() => computeAbcClassification(pallets), [pallets]);
 
-  const palletById = useMemo(() => {
-    const map = new Map<string, PalletRecord>();
-    for (const p of pallets) map.set(p.id, p);
+  const palletsByIdByZone = useMemo(() => {
+    const map: Record<WarehouseZoneId, Map<string, PalletRecord>> = {
+      normal: new Map(),
+      material: new Map(),
+      cold: new Map(),
+    };
+    (['normal', 'material', 'cold'] as WarehouseZoneId[]).forEach((zId) => {
+      for (const p of zones[zId].pallets) {
+        map[zId].set(p.id, p);
+      }
+    });
     return map;
-  }, [pallets]);
+  }, [zones]);
+
+  const palletById = palletsByIdByZone[zoneId];
+
+  const isOrphanTask = useCallback(
+    (cc: CycleCountTask): boolean => {
+      if (isEmptySlotTask(cc)) return false;
+      const ownerZone: WarehouseZoneId = cc.scopeZoneId ?? zoneId;
+      const ownerPalletMap = palletsByIdByZone[ownerZone];
+      const ext = cc as CycleCountTask & {
+        sheetKind?: 'location' | 'product';
+        componentIds?: string[];
+      };
+      if (ext.sheetKind === 'product' && Array.isArray(ext.componentIds)) {
+        if (ext.componentIds.length === 0) return true;
+        return ext.componentIds.every((pid) => {
+          const pal = ownerPalletMap.get(pid);
+          return !pal || Boolean(pal.dateOut);
+        });
+      }
+      if (!cc.palletId) return false;
+      const pallet = ownerPalletMap.get(cc.palletId);
+      return !pallet || Boolean(pallet.dateOut);
+    },
+    [palletsByIdByZone, zoneId]
+  );
+
+  useEffect(() => {
+    const autoCancelNote =
+      'Hủy tự động: hàng không còn trong kho (đã xuất/dọn kệ)';
+    const staleTasks = cycleCounts.filter(
+      (cc) =>
+        (cc.status === 'pending' || cc.status === 'variance_pending') &&
+        isOrphanTask(cc)
+    );
+    if (staleTasks.length === 0) return;
+
+    for (const cc of staleTasks) {
+      const nextNote = cc.note?.includes(autoCancelNote)
+        ? cc.note
+        : cc.note
+        ? `${cc.note} · ${autoCancelNote}`
+        : autoCancelNote;
+      onUpdateCycleCount(
+        {
+          ...cc,
+          status: 'cancelled',
+          note: nextNote,
+        },
+        undefined,
+        cc.scopeZoneId ?? zoneId
+      );
+    }
+  }, [cycleCounts, zones, zoneId, isOrphanTask, onUpdateCycleCount]);
 
   const activeZoneData = useMemo(
     () =>
@@ -444,10 +505,13 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
 
   const sessions = useMemo<CountSessionSummary[]>(() => {
     const map = new Map<string, CountSessionSummary>();
+    const visibleActiveBySid = new Map<string, number>();
+
     for (const cc of cycleCounts) {
       const sid = cc.sessionId || 'cc_lacuu';
       const mode: 'cycle' | 'full' = cc.countMode === 'full' ? 'full' : 'cycle';
       const emptyTask = isEmptySlotTask(cc);
+      const orphan = isOrphanTask(cc);
       let item = map.get(sid);
       if (!item) {
         item = {
@@ -490,24 +554,36 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
         continue;
       }
 
+      if (!orphan) {
+        visibleActiveBySid.set(sid, (visibleActiveBySid.get(sid) || 0) + 1);
+      }
+
       item.totalBookQty += cc.bookQty;
       if (cc.countedQty !== null) {
         item.totalCountedQty += cc.countedQty;
         if (!emptyTask) {
-          const unitPrice = palletById.get(cc.palletId)?.price || 0;
+          const ownerZone: WarehouseZoneId = cc.scopeZoneId ?? zoneId;
+          const unitPrice =
+            typeof cc.unitPrice === 'number'
+              ? cc.unitPrice
+              : palletsByIdByZone[ownerZone].get(cc.palletId)?.price || 0;
           item.varianceValue += (cc.countedQty - cc.bookQty) * unitPrice;
         }
       }
 
       if (cc.status === 'pending') {
-        item.pendingCount += 1;
-        item.unfinishedCount += 1;
+        if (!orphan) {
+          item.pendingCount += 1;
+          item.unfinishedCount += 1;
+        }
       } else if (cc.status === 'counted_match') {
         item.done += 1;
         item.matchCount += 1;
       } else if (cc.status === 'variance_pending') {
         item.varianceCount += 1;
-        item.unfinishedCount += 1;
+        if (!orphan) {
+          item.unfinishedCount += 1;
+        }
       } else if (cc.status === 'approved') {
         item.done += 1;
         item.varianceCount += 1;
@@ -518,16 +594,19 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     list.forEach((s) => {
       s.abcClasses.sort((a, b) => ABC_ORDER[a] - ABC_ORDER[b]);
       const activeTotal = s.total - s.cancelledCount;
+      const visibleActiveCount = visibleActiveBySid.get(s.sessionId) || 0;
+      const allHiddenOrCancelled = s.total > 0 && visibleActiveCount === 0;
       s.pct =
         activeTotal > 0
           ? Math.round((s.done / activeTotal) * 100)
           : s.total > 0
           ? 100
           : 0;
-      s.isCompleted = activeTotal > 0 && s.unfinishedCount === 0;
+      s.isCompleted =
+        (activeTotal > 0 && s.unfinishedCount === 0) || allHiddenOrCancelled;
     });
     return list;
-  }, [cycleCounts, palletById]);
+  }, [cycleCounts, palletsByIdByZone, zoneId, isOrphanTask]);
 
   const { openSessions, completedSessions } = useMemo(() => {
     const sortNewest = (a: CountSessionSummary, b: CountSessionSummary) => {
@@ -704,6 +783,7 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
         itemName: p.name,
         locationCode: entry.locationCode,
         bookQty: p.qty,
+        unitPrice: p.price || 0,
         countedQty: null,
         status: 'pending',
         auditor: auditorName,
@@ -736,14 +816,20 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
     const val = parseFloat(raw);
     if (!Number.isFinite(val) || val < 0) return;
     const isMatch = val === task.bookQty;
+    const ownerZone: WarehouseZoneId = task.scopeZoneId ?? zoneId;
+    const savedUnitPrice =
+      typeof task.unitPrice === 'number'
+        ? task.unitPrice
+        : palletsByIdByZone[ownerZone].get(task.palletId)?.price || 0;
     onUpdateCycleCount(
       {
         ...task,
+        unitPrice: savedUnitPrice,
         countedQty: val,
         status: isMatch ? 'counted_match' : 'variance_pending',
       },
       undefined,
-      task.scopeZoneId ?? zoneId
+      ownerZone
     );
   };
 
@@ -760,17 +846,28 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
   };
 
   const pendingCount = useMemo(
-    () => cycleCounts.filter((c) => c.status === 'pending').length,
-    [cycleCounts]
+    () =>
+      cycleCounts.filter(
+        (c) => !isOrphanTask(c) && c.status === 'pending'
+      ).length,
+    [cycleCounts, isOrphanTask]
   );
   const variancePendingCount = useMemo(
-    () => cycleCounts.filter((c) => c.status === 'variance_pending').length,
-    [cycleCounts]
+    () =>
+      cycleCounts.filter(
+        (c) => !isOrphanTask(c) && c.status === 'variance_pending'
+      ).length,
+    [cycleCounts, isOrphanTask]
+  );
+
+  const nonOrphanCycleCounts = useMemo(
+    () => cycleCounts.filter((cc) => !isOrphanTask(cc)),
+    [cycleCounts, isOrphanTask]
   );
 
   const filteredTasks = useMemo(
     () =>
-      cycleCounts.filter((cc) => {
+      nonOrphanCycleCounts.filter((cc) => {
         const sid = cc.sessionId || 'cc_lacuu';
         if (filterSession !== 'all' && sid !== filterSession) return false;
         if (filterAbc !== 'all') {
@@ -780,7 +877,7 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
         if (filterStatus !== 'all' && cc.status !== filterStatus) return false;
         return true;
       }),
-    [cycleCounts, filterSession, filterAbc, filterStatus]
+    [nonOrphanCycleCounts, filterSession, filterAbc, filterStatus]
   );
 
   const activeSession = useMemo(
@@ -977,8 +1074,9 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
               sessions={sessions}
               activeSession={activeSession}
               tasks={filteredTasks}
-              totalTaskCount={cycleCounts.length}
+              totalTaskCount={nonOrphanCycleCounts.length}
               palletById={palletById}
+              palletsByIdByZone={palletsByIdByZone}
               filterSession={filterSession}
               filterAbc={filterAbc}
               filterStatus={filterStatus}
@@ -998,10 +1096,12 @@ export const CycleCountTab: React.FC<CycleCountTabProps> = ({
         </>
       ) : (
         <CycleCountHistoryView
+          zoneId={zoneId}
           zoneLabel={zoneMeta.label}
           sessions={completedSessions}
           tasksBySession={tasksBySession}
-          palletById={palletById}
+          palletsByIdByZone={palletsByIdByZone}
+          isOrphanTask={isOrphanTask}
           selectedSessionId={selectedHistorySessionId}
           onSelectSession={setSelectedHistorySessionId}
           dateFrom={historyDateFrom}
@@ -1277,7 +1377,9 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
             <span className="font-mono-tabular text-[#0f766e]">
               {targetSlots.length} dòng · {targetRackCount} vị trí có hàng ·{' '}
               {targetPendingCount} chờ xử lý
-              {countMode === 'full' ? ` · ${targetEmptyCount} ô trống` : ''}
+              {countMode === 'full' && targetEmptyCount > 0
+                ? ` · ${targetEmptyCount} ô trống`
+                : ''}
               {skippedPendingCount > 0
                 ? ` · ${skippedPendingCount} bị bỏ qua`
                 : ''}
@@ -1363,8 +1465,10 @@ const CycleCountSessionCreator: React.FC<SessionCreatorProps> = ({
         <div className="text-[11px] text-[#64748b] font-mono-tabular">
           Tổng hợp xem trước: {targetRackCount} vị trí có hàng ·{' '}
           {targetPendingCount} hàng chờ xử lý
-          {countMode === 'full' ? ` · ${targetEmptyCount} ô trống` : ''} ·{' '}
-          {skippedPendingCount} chờ xử lý bị bỏ qua · Đã xuất kho (không kiểm):{' '}
+          {countMode === 'full' && targetEmptyCount > 0
+            ? ` · ${targetEmptyCount} ô trống`
+            : ''}{' '}
+          · {skippedPendingCount} chờ xử lý bị bỏ qua · Đã xuất kho (không kiểm):{' '}
           {outCount} pallet
         </div>
       </div>
@@ -1573,10 +1677,12 @@ const CycleCountSessionList: React.FC<SessionListProps> = ({
 };
 
 interface HistoryViewProps {
+  zoneId: WarehouseZoneId;
   zoneLabel: string;
   sessions: CountSessionSummary[];
   tasksBySession: Map<string, CycleCountTask[]>;
-  palletById: Map<string, PalletRecord>;
+  palletsByIdByZone: Record<WarehouseZoneId, Map<string, PalletRecord>>;
+  isOrphanTask: (cc: CycleCountTask) => boolean;
   selectedSessionId: string | null;
   onSelectSession: (sessionId: string | null) => void;
   dateFrom: string;
@@ -1617,10 +1723,12 @@ function formatMonthGroupHeading(ymKey: string): string {
 }
 
 const CycleCountHistoryView: React.FC<HistoryViewProps> = ({
+  zoneId,
   zoneLabel,
   sessions,
   tasksBySession,
-  palletById,
+  palletsByIdByZone,
+  isOrphanTask,
   selectedSessionId,
   onSelectSession,
   dateFrom,
@@ -1788,9 +1896,11 @@ const CycleCountHistoryView: React.FC<HistoryViewProps> = ({
             <tbody className="divide-y divide-[#e2e8f0]">
               {detailTasks.map((cc) => {
                 const emptySlot = isEmptySlotTask(cc);
+                const ownerZone: WarehouseZoneId = cc.scopeZoneId ?? zoneId;
                 const pallet = cc.palletId
-                  ? palletById.get(cc.palletId)
+                  ? palletsByIdByZone[ownerZone].get(cc.palletId)
                   : undefined;
+                const orphan = isOrphanTask(cc);
                 const diff =
                   cc.countedQty !== null ? cc.countedQty - cc.bookQty : null;
 
@@ -1812,6 +1922,11 @@ const CycleCountHistoryView: React.FC<HistoryViewProps> = ({
                           {cc.lotNumber && cc.lotNumber !== '—'
                             ? ` · Lô ${cc.lotNumber}`
                             : ''}
+                          {orphan && (
+                            <span className="ml-1.5 inline-block bg-[#f1f5f9] text-[#475569] px-1.5 py-0 text-[10px] font-medium">
+                              Hàng không còn
+                            </span>
+                          )}
                         </div>
                       )}
                     </td>
@@ -2061,6 +2176,7 @@ interface TaskTableProps {
   tasks: CycleCountTask[];
   totalTaskCount: number;
   palletById: Map<string, PalletRecord>;
+  palletsByIdByZone: Record<WarehouseZoneId, Map<string, PalletRecord>>;
   filterSession: string;
   filterAbc: 'all' | AbcClass;
   filterStatus: 'all' | CycleCountTask['status'];
@@ -2086,6 +2202,7 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
   tasks,
   totalTaskCount,
   palletById,
+  palletsByIdByZone,
   filterSession,
   filterAbc,
   filterStatus,
@@ -2306,8 +2423,9 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                 const isPending = cc.status === 'pending';
                 const emptySlot = isEmptySlotTask(cc);
                 const legacy = isLegacyTask(cc);
+                const ownerZoneId = cc.scopeZoneId ?? zoneId;
                 const pallet = cc.palletId
-                  ? palletById.get(cc.palletId)
+                  ? palletsByIdByZone[ownerZoneId].get(cc.palletId)
                   : undefined;
 
                 let stateCls = SLOT_STATE_CLS.in_use;
@@ -2337,7 +2455,6 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                 const expiryState = pallet
                   ? palletStatus(pallet).expiryState
                   : 'none';
-                const ownerZoneId = cc.scopeZoneId ?? zoneId;
                 const itemNameKey = (
                   cc.itemName ||
                   pallet?.name ||
@@ -2528,7 +2645,7 @@ const CycleCountTaskTable: React.FC<TaskTableProps> = ({
                               Phê duyệt điều chỉnh
                             </button>
                           )}
-                        {cc.palletId ? (
+                        {cc.palletId && pallet ? (
                           <button
                             type="button"
                             onClick={() => onLocateIn3D(cc.palletId, ownerZoneId)}

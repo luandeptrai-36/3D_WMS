@@ -87,6 +87,7 @@ const _rayHit = new THREE.Vector3();
 const TRUCK_BED_Y = 0.78;
 const RACK_OPACITY_STORAGE_KEY = 'khovand3d_rack_opacity_v3';
 const DEFAULT_RACK_OPACITY = 0.15;
+const STAGED_PALLET_COLOR_HEX = 0xf59e0b;
 
 function loadInitialRackOpacity(): number {
   try {
@@ -179,6 +180,8 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     label: string;
     palletCode?: string;
     palletName?: string;
+    palletQtyText?: string;
+    statusBadge?: string;
   } | null>(null);
   const [activeMotionLabel, setActiveMotionLabel] = useState<string | null>(null);
   const [dragLevelOffset, setDragLevelOffset] = useState<number | null>(null);
@@ -407,9 +410,10 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     const staticGroup = new THREE.Group();
     const rackGroup = new THREE.Group();
     const slotGroup = new THREE.Group();
+    const stagedGroup = new THREE.Group();
     const dynamicGroup = new THREE.Group();
     const motionVisualGroup = new THREE.Group();
-    scene.add(staticGroup, rackGroup, slotGroup, dynamicGroup, motionVisualGroup);
+    scene.add(staticGroup, rackGroup, slotGroup, stagedGroup, dynamicGroup, motionVisualGroup);
 
     // Dual Forklifts (Inbound & Outbound) & separate Cargo Truck rigs at dock
     const forkliftIn: ForkliftRig = createForkliftModel(shadowTex, 0x0f766e);
@@ -470,6 +474,9 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
     let slotHitBoxes: THREE.InstancedMesh | null = null;
     let highlightSprite: THREE.Sprite | null = null;
     let occupiedSlotToPallet = new Map<number, PalletRecord>();
+    let stagedHitMeshes: THREE.Mesh[] = [];
+    let stagedHitToPallet = new Map<THREE.Object3D, PalletRecord>();
+    let stagedPalletToPos = new Map<string, THREE.Vector3>();
     let hiddenSlots = new Set<number>();
 
     // Smooth camera preset / fly-to target
@@ -987,6 +994,113 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       }
     }
 
+    function getStagedPalletWorldPos(
+      index: number,
+      p: WarehouseParams,
+      l: WarehouseLayout,
+      dims: { dx: number; dy: number; dz: number }
+    ): THREE.Vector3 {
+      const dInfoOut = getDockGeometryInfo(p, l, 'out');
+      const dockPos = dInfoOut.dockPos;
+      const perLine = 4;
+      const col = Math.floor(index / perLine);
+      const rowInCol = index % perLine;
+      const lateralStep = (l.alongLength ? dims.dz : dims.dx) + 0.35;
+      const outwardStep = (l.alongLength ? dims.dx : dims.dz) + 0.35;
+      const sideStart = DOCK_BAY_WIDTH / 2 + 0.85 + (l.alongLength ? dims.dz : dims.dx) / 2;
+      const outwardStart = -1.1 - (l.alongLength ? dims.dx : dims.dz) / 2;
+
+      if (l.alongLength) {
+        return new THREE.Vector3(
+          outwardStart - rowInCol * outwardStep,
+          0,
+          dockPos.z + sideStart + col * lateralStep
+        );
+      }
+      return new THREE.Vector3(
+        dockPos.x + sideStart + col * lateralStep,
+        0,
+        outwardStart - rowInCol * outwardStep
+      );
+    }
+
+    function rebuildStagedPallets() {
+      disposeGroupChildren(stagedGroup);
+      stagedHitMeshes = [];
+      stagedHitToPallet.clear();
+      stagedPalletToPos.clear();
+
+      const { params: p, layout: l, pallets: plist } = stateRef.current;
+      if (p.plL <= 0 || p.plW <= 0 || p.plH <= 0) return;
+
+      const stagedPallets = plist.filter((pal) => !palletStatus(pal).out && Boolean(pal.staged));
+      if (stagedPallets.length === 0) return;
+
+      const dims = getDimsForPallet(p, l);
+      const positions = stagedPallets.map((_, idx) => getStagedPalletWorldPos(idx, p, l, dims));
+
+      // Ground staging zone highlight pad beneath staged pallets
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const pos of positions) {
+        minX = Math.min(minX, pos.x - dims.dx / 2);
+        maxX = Math.max(maxX, pos.x + dims.dx / 2);
+        minZ = Math.min(minZ, pos.z - dims.dz / 2);
+        maxZ = Math.max(maxZ, pos.z + dims.dz / 2);
+      }
+      const padW = Math.max(dims.dx + 0.5, maxX - minX + 0.6);
+      const padD = Math.max(dims.dz + 0.5, maxZ - minZ + 0.6);
+      const padCenterX = (minX + maxX) / 2;
+      const padCenterZ = (minZ + maxZ) / 2;
+
+      const stagingPad = new THREE.Mesh(
+        new THREE.PlaneGeometry(padW, padD),
+        new THREE.MeshBasicMaterial({
+          color: STAGED_PALLET_COLOR_HEX,
+          transparent: true,
+          opacity: 0.14,
+          depthWrite: false,
+        })
+      );
+      stagingPad.rotation.x = -Math.PI / 2;
+      stagingPad.position.set(padCenterX, 0.008, padCenterZ);
+      stagedGroup.add(stagingPad);
+
+      const stagingBorder = new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(padW, 0.02, padD)),
+        new THREE.LineBasicMaterial({ color: STAGED_PALLET_COLOR_HEX })
+      );
+      stagingBorder.position.set(padCenterX, 0.015, padCenterZ);
+      stagedGroup.add(stagingBorder);
+
+      stagedPallets.forEach((pal, idx) => {
+        const pos = positions[idx];
+        const mesh = createCompositePalletMesh(
+          dims.dx,
+          dims.dy,
+          dims.dz,
+          STAGED_PALLET_COLOR_HEX,
+          cargoTex
+        );
+        mesh.position.set(pos.x, 0, pos.z);
+        stagedGroup.add(mesh);
+
+        const hitBox = new THREE.Mesh(
+          new THREE.BoxGeometry(dims.dx * 1.04, dims.dy * 1.04, dims.dz * 1.04),
+          new THREE.MeshBasicMaterial({ visible: false })
+        );
+        hitBox.position.set(pos.x, dims.dy / 2, pos.z);
+        hitBox.layers.set(1);
+        stagedGroup.add(hitBox);
+
+        stagedHitMeshes.push(hitBox);
+        stagedHitToPallet.set(hitBox, pal);
+        stagedPalletToPos.set(pal.id, pos);
+      });
+    }
+
     function rebuildSlots() {
       disposeGroupChildren(slotGroup);
       woodInst = null;
@@ -1147,6 +1261,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       slotHitBoxes.computeBoundingSphere();
 
       slotGroup.add(woodInst, cargoInst, emptyInst, slotHitBoxes);
+      rebuildStagedPallets();
       updateHighlightSprite();
     }
 
@@ -1187,6 +1302,16 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
         const pos = palletWorldPos(row, col, lvl, p, l, new THREE.Vector3());
         highlightSprite = createLabelSprite(labelText, '#0f766e');
         highlightSprite.position.set(pos.x, pos.y + p.plH / 2 + 0.65, pos.z);
+        dynamicGroup.add(highlightSprite);
+      } else if (selId && stagedPalletToPos.has(selId)) {
+        const pos = stagedPalletToPos.get(selId)!;
+        const pal = stateRef.current.pallets.find((x) => x.id === selId);
+        const dims = getDimsForPallet(p, l);
+        const txt = pal?.staged?.doCode
+          ? `${pal.code} · Chờ duyệt (${pal.staged.doCode})`
+          : `${pal?.code || ''} · Chờ duyệt`;
+        highlightSprite = createLabelSprite(txt, '#d97706');
+        highlightSprite.position.set(pos.x, dims.dy + 0.65, pos.z);
         dynamicGroup.add(highlightSprite);
       }
     }
@@ -2023,13 +2148,40 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       }
 
       const now = performance.now();
-      if (now - lastHoverCheck < 55 || !slotHitBoxes) return;
+      if (now - lastHoverCheck < 55 || (!slotHitBoxes && stagedHitMeshes.length === 0)) return;
       lastHoverCheck = now;
 
       raycaster.setFromCamera(pointerNdc, camera);
-      const hits = raycaster.intersectObject(slotHitBoxes, false);
-      if (hits.length > 0 && typeof hits[0].instanceId === 'number') {
-        const slotIdx = hits[0].instanceId;
+      const slotHits = slotHitBoxes ? raycaster.intersectObject(slotHitBoxes, false) : [];
+      const stagedHits =
+        stagedHitMeshes.length > 0 ? raycaster.intersectObjects(stagedHitMeshes, false) : [];
+      const nearestStaged = stagedHits[0];
+      const nearestSlot = slotHits[0];
+      const useStaged =
+        !stateRef.current.pickingDestinationFor &&
+        Boolean(nearestStaged) &&
+        (!nearestSlot || nearestStaged.distance <= nearestSlot.distance);
+
+      if (useStaged && nearestStaged) {
+        const stagedPal = stagedHitToPallet.get(nearestStaged.object);
+        if (stagedPal) {
+          const doCode = stagedPal.staged?.doCode || '';
+          domEl.style.cursor = 'pointer';
+          callbacksRef.current.setHoveredInfo({
+            label: 'Bãi xuất (OUT)',
+            palletCode: stagedPal.code,
+            palletName: stagedPal.name,
+            palletQtyText: `${stagedPal.qty} ${stagedPal.unit}`,
+            statusBadge: doCode
+              ? `Chờ duyệt (chờ kế toán) · ${doCode}`
+              : 'Chờ duyệt (chờ kế toán)',
+          });
+          return;
+        }
+      }
+
+      if (nearestSlot && typeof nearestSlot.instanceId === 'number') {
+        const slotIdx = nearestSlot.instanceId;
         const { row, col, lvl } = slotIndexToRCL(slotIdx, stateRef.current.layout);
         const pal = occupiedSlotToPallet.get(slotIdx);
         domEl.style.cursor = pal || stateRef.current.pickingDestinationFor ? 'pointer' : 'grab';
@@ -2037,6 +2189,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
           label: locLabel(row, col, lvl, stateRef.current.zoneId),
           palletCode: pal?.code,
           palletName: pal?.name,
+          palletQtyText: pal ? `${pal.qty} ${pal.unit}` : undefined,
         });
       } else {
         domEl.style.cursor = 'grab';
@@ -2071,20 +2224,37 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
 
       // Click detection (< 6px drag threshold)
       const moveDist = Math.hypot(e.clientX - pointerDownXY.x, e.clientY - pointerDownXY.y);
-      if (moveDist > 6 || !slotHitBoxes) return;
+      if (moveDist > 6 || (!slotHitBoxes && stagedHitMeshes.length === 0)) return;
 
       updatePointerNdc(e);
       raycaster.setFromCamera(pointerNdc, camera);
-      const hits = raycaster.intersectObject(slotHitBoxes, false);
-      if (hits.length === 0 || typeof hits[0].instanceId !== 'number') {
-        if (!stateRef.current.pickingDestinationFor) {
+      const slotHits = slotHitBoxes ? raycaster.intersectObject(slotHitBoxes, false) : [];
+      const stagedHits =
+        stagedHitMeshes.length > 0 ? raycaster.intersectObjects(stagedHitMeshes, false) : [];
+      const nearestStaged = stagedHits[0];
+      const nearestSlot = slotHits[0];
+      const useStaged =
+        Boolean(nearestStaged) &&
+        (!nearestSlot || nearestStaged.distance <= nearestSlot.distance);
+
+      const pickingForId = stateRef.current.pickingDestinationFor;
+
+      if (!pickingForId && useStaged && nearestStaged) {
+        const stagedPal = stagedHitToPallet.get(nearestStaged.object);
+        if (stagedPal) {
+          callbacksRef.current.onSelectPallet(stagedPal.id, null);
+          return;
+        }
+      }
+
+      if (!nearestSlot || typeof nearestSlot.instanceId !== 'number') {
+        if (!pickingForId) {
           callbacksRef.current.onSelectPallet(null, null);
         }
         return;
       }
 
-      const slotIdx = hits[0].instanceId;
-      const pickingForId = stateRef.current.pickingDestinationFor;
+      const slotIdx = nearestSlot.instanceId;
 
       if (pickingForId) {
         const pal = stateRef.current.pallets.find((x) => x.id === pickingForId);
@@ -2504,6 +2674,7 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
       disposeGroupChildren(staticGroup);
       disposeGroupChildren(rackGroup);
       disposeGroupChildren(slotGroup);
+      disposeGroupChildren(stagedGroup);
       disposeGroupChildren(dynamicGroup);
       disposeGroupChildren(motionVisualGroup);
       floorTex.dispose();
@@ -2659,8 +2830,12 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               <span className="font-mono-tabular font-bold text-sm text-[#0f172a]">
                 {selectedPallet.code}
               </span>
-              <span className="font-mono-tabular font-bold text-[#0f766e]">
-                {selectedLoc || 'Ngoài sơ đồ'}
+              <span
+                className={`font-mono-tabular font-bold ${
+                  selectedPallet.staged ? 'text-[#b45309]' : 'text-[#0f766e]'
+                }`}
+              >
+                {selectedPallet.staged ? 'Bãi xuất (OUT)' : selectedLoc || 'Ngoài sơ đồ'}
               </span>
               <button
                 type="button"
@@ -2671,6 +2846,12 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               </button>
             </div>
             <div className="text-[#334155] font-semibold truncate">{selectedPallet.name}</div>
+            {selectedPallet.staged && (
+              <div className="bg-[#fffbeb] border border-[#fde68a] rounded-md px-2 py-1 text-[11px] font-medium text-[#b45309]">
+                Chờ duyệt (chờ kế toán)
+                {selectedPallet.staged.doCode ? ` · ${selectedPallet.staged.doCode}` : ''}
+              </div>
+            )}
             <div className="text-[#64748b] font-mono-tabular">
               {selectedPallet.qty} {selectedPallet.unit} ·{' '}
               {(selectedPallet.qty * (selectedPallet.unitWeight || 0)).toLocaleString('vi-VN')} kg ·{' '}
@@ -2721,21 +2902,25 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
               </div>
             )}
             <div className="flex items-center gap-1.5 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setInteractionMode('select');
-                  setPickingDestinationFor(selectedPallet.id);
-                }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1.5 rounded-lg text-[11px] whitespace-nowrap cursor-pointer transition-colors"
-              >
-                <ArrowRightLeft className="w-3.5 h-3.5" />
-                Di chuyển 3D
-              </button>
+              {!selectedPallet.staged && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractionMode('select');
+                    setPickingDestinationFor(selectedPallet.id);
+                  }}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 bg-[#0f766e] hover:bg-[#0d9488] text-white font-semibold px-2.5 py-1.5 rounded-lg text-[11px] whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5" />
+                  Di chuyển 3D
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onOpenPalletDetail(selectedPallet.id)}
-                className="inline-flex items-center justify-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors"
+                className={`${
+                  selectedPallet.staged ? 'flex-1' : ''
+                } inline-flex items-center justify-center gap-1 bg-[#f8fafc] hover:bg-[#f1f5f9] border border-[#cbd5e1] text-[#0f172a] px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors`}
               >
                 <Eye className="w-3.5 h-3.5" />
                 Chi tiết
@@ -2746,14 +2931,20 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
 
         {hoveredInfo && (
           <div className="bg-white/95 border border-[#cbd5e1] rounded-lg shadow-xs px-2.5 py-1.5 text-[11px] font-mono-tabular text-[#334155]">
-            <span className="text-[#0f766e] font-semibold">{hoveredInfo.label}</span>
-            {hoveredInfo.palletCode ? (
-              <span>
-                {' '}
-                · {hoveredInfo.palletCode} — {hoveredInfo.palletName}
-              </span>
-            ) : (
-              <span className="text-[#64748b]"> · Ô trống</span>
+            <div>
+              <span className="text-[#0f766e] font-semibold">{hoveredInfo.label}</span>
+              {hoveredInfo.palletCode ? (
+                <span>
+                  {' '}
+                  · {hoveredInfo.palletCode} — {hoveredInfo.palletName}
+                  {hoveredInfo.palletQtyText ? ` · ${hoveredInfo.palletQtyText}` : ''}
+                </span>
+              ) : (
+                <span className="text-[#64748b]"> · Ô trống</span>
+              )}
+            </div>
+            {hoveredInfo.statusBadge && (
+              <div className="text-[#b45309] font-semibold mt-0.5">{hoveredInfo.statusBadge}</div>
             )}
           </div>
         )}
@@ -2812,6 +3003,30 @@ export const Warehouse3DViewport: React.FC<Warehouse3DViewportProps> = ({
                       : 'Màu: Theo tầng'}
                   </span>
                 </button>
+                {colorViewMode === 'lotStatus' && (
+                  <div className="px-2 py-1.5 rounded-md border border-[#cbd5e1]/80 bg-white/70 space-y-1 text-[10px] text-[#475569]">
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-xs bg-[#5ca46c] shrink-0" />
+                      <span>Đạt chuẩn</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-xs bg-[#e8b84b] shrink-0" />
+                      <span>Sắp hết hạn</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-xs bg-[#ff7a29] shrink-0" />
+                      <span>Biệt trữ QC</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-xs bg-[#c94f4f] shrink-0" />
+                      <span>Khóa / Hết hạn</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-xs bg-[#f59e0b] shrink-0" />
+                      <span className="font-medium text-[#b45309]">Chờ duyệt (bãi xuất)</span>
+                    </div>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowRacks((v) => !v)}

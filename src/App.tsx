@@ -16,7 +16,7 @@ import {
 } from './types/warehouse';
 import {
   AUTO_SYNC_ZONE_LAYOUT,
-  DEFAULT_PARAMS,
+  DEFAULT_PARAMS_BY_ZONE,
   WAREHOUSE_ZONES,
   assignBatchPutAwaySlots,
   computeAbcClassification,
@@ -55,7 +55,7 @@ const STORAGE_KEY_V2 = 'khovand3d_zones_v2';
 
 function createDefaultZoneStore(zoneId: WarehouseZoneId): ZoneStore {
   return {
-    params: { ...DEFAULT_PARAMS },
+    params: { ...DEFAULT_PARAMS_BY_ZONE[zoneId] },
     pallets: createInitialPalletsForZone(zoneId),
     ioRecords: [],
     asns: createInitialAsnsForZone(zoneId),
@@ -64,10 +64,32 @@ function createDefaultZoneStore(zoneId: WarehouseZoneId): ZoneStore {
   };
 }
 
+function isLegacyDefaultParams(p?: Partial<WarehouseParams> | null): boolean {
+  if (!p) return true;
+  return (
+    p.orientation === 'length' &&
+    p.L === 36 &&
+    p.W === 22 &&
+    p.H === 8 &&
+    p.plL === 1.2 &&
+    p.plW === 1.0 &&
+    p.plH === 1.4 &&
+    p.aisle === 3.0 &&
+    p.lvlGap === 0.2 &&
+    p.topGap === 0.5 &&
+    p.wallGap === 0.5 &&
+    p.wgtPerPallet === 500 &&
+    p.volPerPallet === 1.8
+  );
+}
+
 function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneStore {
   if (!store || !Array.isArray(store.pallets)) {
     return createDefaultZoneStore(zoneId);
   }
+  const effectiveParams = isLegacyDefaultParams(store.params)
+    ? { ...DEFAULT_PARAMS_BY_ZONE[zoneId] }
+    : store.params;
   const today = todayISO();
   const hasLegacySkewedSeed = store.pallets.some(
     (p) =>
@@ -79,6 +101,7 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
   if (hasLegacySkewedSeed) {
     return {
       ...store,
+      params: effectiveParams,
       pallets: createInitialPalletsForZone(zoneId),
       outboundOrders: Array.isArray(store.outboundOrders) ? store.outboundOrders : [],
     };
@@ -153,6 +176,7 @@ function normalizeZoneStore(zoneId: WarehouseZoneId, store?: ZoneStore): ZoneSto
     : createInitialCycleCountsForZone(zoneId);
   return {
     ...store,
+    params: effectiveParams,
     pallets: normalizedPallets,
     asns: normalizedAsns,
     cycleCounts: normalizedCycleCounts,
@@ -1074,7 +1098,7 @@ export default function App() {
             ? `${pal.code} · ${locLabel(row, col, lvl, zoneId)}`
             : locLabel(row, col, lvl, zoneId)
         );
-      } else if (!palletId) {
+      } else {
         setHighlightedSlot(null);
         setHighlightedLabel(null);
       }
@@ -1378,28 +1402,97 @@ export default function App() {
   }, [moveQueue, pallets, zoneId, zoneMeta.rule, slotAssignments, layout, enqueueMove]);
 
   const handleClearRacks3D = useCallback(() => {
-    const inStockCountBefore = pallets.filter(
-      (p) => !palletStatus(p).out && !p.staged && p.putAwayVerified !== false
-    ).length;
+    const zStore = zonesRef.current[zoneId];
+    const activePallets = zStore.pallets.filter((p) => !palletStatus(p).out);
+    const removedCount = activePallets.length;
+
     setMoveQueue([]);
     setSelectedPalletId(null);
     setHighlightedSlot(null);
     setHighlightedLabel(null);
     setFocusSlotRequest(null);
 
-    if (inStockCountBefore === 0 && moveQueue.length === 0) {
+    // 1. ASNs: keep only completed put-away ASNs as history; delete unfinished ASNs
+    const nextAsns = zStore.asns.filter((asn) => {
+      if (asn.stage === 'completed') return true;
+      const createdIds = asn.createdPalletIds || [];
+      const doneIds = asn.putAwayDoneIds || [];
+      return createdIds.length > 0 && createdIds.every((id) => doneIds.includes(id));
+    });
+
+    // 2. Outbound orders: delete in-progress orders (draft/allocated/picking/packed/awaiting_approval); keep shipped/cancelled history
+    const inProgressOrderStatuses = new Set([
+      'draft',
+      'allocated',
+      'picking',
+      'packed',
+      'awaiting_approval',
+    ]);
+    const nextOrders = zStore.outboundOrders.filter(
+      (ord) => !inProgressOrderStatuses.has(ord.status)
+    );
+
+    // 3. Cycle counts: delete unfinished sessions (any session having pending or variance_pending tasks); keep completed sessions
+    const unfinishedSessionIds = new Set<string>();
+    for (const cc of zStore.cycleCounts) {
+      if (cc.status === 'pending' || cc.status === 'variance_pending') {
+        unfinishedSessionIds.add(cc.sessionId || 'cc_lacuu');
+      }
+    }
+
+    const removedPriceById = new Map<string, number>();
+    for (const p of activePallets) {
+      removedPriceById.set(p.id, p.price || 0);
+    }
+
+    const nextCycleCounts = zStore.cycleCounts
+      .filter((cc) => !unfinishedSessionIds.has(cc.sessionId || 'cc_lacuu'))
+      .map((cc) => {
+        if (typeof cc.unitPrice === 'number' || !cc.palletId) return cc;
+        const pPrice = removedPriceById.get(cc.palletId);
+        return pPrice !== undefined ? { ...cc, unitPrice: pPrice } : cc;
+      });
+
+    const hasUnfinishedDocs =
+      nextAsns.length < zStore.asns.length ||
+      nextOrders.length < zStore.outboundOrders.length ||
+      nextCycleCounts.length < zStore.cycleCounts.length;
+
+    if (removedCount === 0 && moveQueue.length === 0 && !hasUnfinishedDocs) {
       setArrangeNotice(`Trên kệ ${zoneMeta.label} hiện không có kiện hàng nào.`);
       window.setTimeout(() => setArrangeNotice(null), 3500);
       return;
     }
 
-    const afterClear = pallets.filter((p) => palletStatus(p).out);
+    if (removedCount === 0 && !hasUnfinishedDocs) {
+      setArrangeNotice(`Đã hủy hàng đợi di chuyển tại ${zoneMeta.label}.`);
+      window.setTimeout(() => setArrangeNotice(null), 3500);
+      return;
+    }
+
+    // Keep only shipped (dateOut) pallets and ioRecords as history
+    const afterClear = zStore.pallets
+      .map((p) => (p.staged && !palletStatus(p).out ? { ...p, staged: undefined } : p))
+      .filter((p) => palletStatus(p).out);
+
+    zonesRef.current = {
+      ...zonesRef.current,
+      [zoneId]: {
+        ...zStore,
+        cycleCounts: nextCycleCounts,
+        outboundOrders: nextOrders,
+        asns: nextAsns,
+      },
+    };
+
+    const clearNotice = `Đã xóa sạch hàng trên kệ + dữ liệu ASN/đơn xuất/kiểm kê đang làm dở tại ${zoneMeta.label}.`;
+
     syncZoneLayout(zoneId, {
       basePallets: afterClear,
-      noticePrefix: `Đã xóa sạch ${inStockCountBefore} cục hàng trên kệ tại ${zoneMeta.label}.`,
+      noticePrefix: clearNotice,
       durationMs: 4000,
     });
-  }, [pallets, moveQueue.length, zoneId, zoneMeta.label, syncZoneLayout]);
+  }, [moveQueue.length, zoneId, zoneMeta.label, syncZoneLayout]);
 
   const handleAddPallets = (
     newPallets: PalletRecord[],
